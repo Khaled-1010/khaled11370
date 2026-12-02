@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="background" x1="20" y1="18" x2="232" y2="238" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#10213A"/>
+      <stop offset="1" stop-color="#1D4268"/>
+    </linearGradient>
+    <linearGradient id="building" x1="72" y1="104" x2="190" y2="207" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#24496A"/>
+      <stop offset="1" stop-color="#142B47"/>
+    </linearGradient>
+    <linearGradient id="roof" x1="50" y1="55" x2="195" y2="116" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#59D6DE"/>
+      <stop offset="1" stop-color="#32AFC7"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#background)"/>
+  <rect x="13" y="13" width="230" height="230" rx="55" stroke="#FFFFFF" stroke-opacity=".09" stroke-width="2"/>
+  <path d="M71 109h114a12 12 0 0 1 12 12v83a12 12 0 0 1-12 12H71a12 12 0 0 1-12-12v-83a12 12 0 0 1 12-12Z" fill="url(#building)" stroke="#D8F1F7" stroke-width="3"/>
+  <path d="m42 101 86-54 86 54-10 15-76-48-76 48-10-15Z" fill="url(#roof)"/>
+  <path d="M74 113h108v91a8 8 0 0 1-8 8H82a8 8 0 0 1-8-8v-91Z" fill="#122842"/>
+  <path d="M84 182h88" stroke="#83A5BB" stroke-opacity=".7" stroke-width="3" stroke-linecap="round"/>
+  <rect x="92" y="153" width="17" height="29" rx="4" fill="#45C6D4"/>
+  <rect x="119" y="137" width="17" height="45" rx="4" fill="#6BD3CB"/>
+  <rect x="146" y="119" width="17" height="63" rx="4" fill="#F2C45E"/>
+  <path d="M98 158v18M125 142v34M152 124v52" stroke="#FFFFFF" stroke-opacity=".35" stroke-width="2" stroke-linecap="round"/>
+  <path d="M47 220h162" stroke="#55C7D5" stroke-opacity=".5" stroke-width="3" stroke-linecap="round"/>
+  <path d="M113 220h30" stroke="#F2C45E" stroke-width="4" stroke-linecap="round"/>
+</svg>
