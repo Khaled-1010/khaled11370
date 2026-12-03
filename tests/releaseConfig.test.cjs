@@ -35,17 +35,22 @@ test('unsigned release builds explicitly disable publisher signature verificatio
     assert.equal(supportsAutomaticUpdates(feed), false);
 });
 
-test('the release workflow validates the tag and publishes through the release script', () => {
+test('the release workflow builds once, uploads every asset to one draft, then publishes it', () => {
     const pkg = JSON.parse(read('package.json'));
     const workflow = read('.github/workflows/release.yml');
 
     assert.equal(pkg.scripts['release:win'], 'npm run build && electron-builder --win nsis --publish always');
+    assert.equal(pkg.scripts['pack:win:nsis'], 'npm run build && electron-builder --win nsis --publish never');
     assert.equal(pkg.scripts['dist:win:nsis'], 'npm run build && electron-builder --win nsis');
     assert.match(workflow, /tags:\s*\n\s*-\s*'v\*'/);
     assert.match(workflow, /RELEASE_TAG: \$\{\{ github\.ref_name \}\}/);
     assert.match(workflow, /npm test/);
     assert.match(workflow, /npm run lint/);
-    assert.match(workflow, /npm run release:win/);
+    assert.match(workflow, /npm run pack:win:nsis/);
+    assert.doesNotMatch(workflow, /npm run release:win/);
+    assert.match(workflow, /gh release create \$env:RELEASE_TAG --draft --verify-tag/);
+    assert.match(workflow, /ERP-Warehouse-Setup-\$version\.exe\.blockmap/);
+    assert.match(workflow, /gh release upload \$env:RELEASE_TAG @assets --clobber/);
     assert.match(workflow, /gh release edit \$env:RELEASE_TAG --draft=false --latest/);
     assert.match(workflow, /contents: write/);
 });

@@ -61,28 +61,56 @@ jobs:
       - name: فحص TypeScript
         run: npm run lint
 
-      - name: بناء مثبت Windows NSIS وإنشاء مسودة الإصدار
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm run release:win
-
-      - name: إنشاء ملف بصمات SHA256 وإرفاقه بمسودة الإصدار
+      - name: تجهيز مسودة إصدار واحدة لكل الوسائط
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          $files = Get-ChildItem release -File | Where-Object {
-            $_.Name -match '\.(exe|blockmap)$' -or $_.Name -eq 'latest.yml'
+          $existing = gh release view $env:RELEASE_TAG --json isDraft 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $data = $existing | ConvertFrom-Json
+            if (-not $data.isDraft) {
+              throw "الإصدار $env:RELEASE_TAG منشور مسبقًا؛ أنشئ إصدارًا جديدًا بدل تعديل إصدار غير قابل للتعديل."
+            }
+            Write-Host "توجد مسودة إصدار سابقة؛ سيتم استخدامها."
+          } else {
+            gh release create $env:RELEASE_TAG --draft --verify-tag `
+              --title "الإصدار $env:RELEASE_TAG" `
+              --notes "إصدار Windows $env:RELEASE_TAG"
           }
-          if (-not $files) { throw 'لم يتم العثور على ملفات الإصدار في مجلد release.' }
 
+      - name: بناء مثبت Windows NSIS دون نشر
+        run: npm run pack:win:nsis
+
+      - name: التحقق من الوسائط وإنشاء بصمات SHA256 ورفعها
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $exe = Get-Item "release/ERP-Warehouse-Setup-$version.exe"
+          $blockmap = Get-Item "release/ERP-Warehouse-Setup-$version.exe.blockmap"
+          $latest = Get-Item 'release/latest.yml'
+
+          $files = @($exe, $blockmap, $latest)
           $lines = foreach ($file in $files) {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
             "$hash  $($file.Name)"
           }
           $lines | Set-Content -Path release/SHA256SUMS.txt -Encoding ascii
-          gh release upload $env:RELEASE_TAG release/SHA256SUMS.txt --clobber
+
+          $assets = @($files.FullName) + (Resolve-Path release/SHA256SUMS.txt).Path
+          gh release upload $env:RELEASE_TAG @assets --clobber
+
+          $uploaded = gh release view $env:RELEASE_TAG --json assets --jq '.assets[].name'
+          $expected = @($exe.Name, $blockmap.Name, $latest.Name, 'SHA256SUMS.txt')
+          foreach ($name in $expected) {
+            if ($uploaded -notcontains $name) {
+              throw "الملف $name لم يُرفع إلى مسودة الإصدار $env:RELEASE_TAG."
+            }
+          }
 
       - name: نشر الإصدار بعد رفع جميع الملفات
         shell: pwsh

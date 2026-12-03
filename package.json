@@ -1,7 +1,7 @@
 {
   "name": "erp-warehouse-system",
   "private": true,
-  "version": "1.0.15",
+  "version": "1.0.16",
   "description": "نظام متكامل لإدارة المخازن والمحاسبة المالية",
   "author": "ERP Warehouse Accounting",
   "repository": {
@@ -30,6 +30,7 @@
     "dist:win:nsis": "npm run build && electron-builder --win nsis",
     "dist:win:zip": "npm run build && electron-builder --win zip",
     "dist:win": "npm run build && electron-builder --win",
+    "pack:win:nsis": "npm run build && electron-builder --win nsis --publish never",
     "release:win": "npm run build && electron-builder --win nsis --publish always"
   },
   "dependencies": {
