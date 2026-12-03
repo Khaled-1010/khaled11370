@@ -52,10 +52,10 @@ docker compose exec app node scripts/docker-setup-admin.mjs
 
 ### إصدار نسخة جديدة
 
-1. حدّث `version` في `package.json` (مثلًا من `1.0.13` إلى `1.0.14`) مع تضمين التغييرات في commit.
+1. حدّث `version` في `package.json` (مثلًا من `1.0.14` إلى `1.0.15`) مع تضمين التغييرات في commit.
 2. أنشئ الوسم المطابق وادفعه مع الفرع:
    ```powershell
-   git tag v1.0.14
+   git tag v1.0.15
    git push origin main --tags
    ```
 3. يتحقق الـ workflow من تطابق الوسم مع `version`، ثم يشغّل الاختبارات وفحص TypeScript، ويبني مثبت NSIS، ويرفع `latest.yml` وملف التثبيت وملف `SHA256SUMS.txt` إلى مسودة إصدار، ثم ينشر المسودة بعد اكتمال الرفع. هذا الترتيب ضروري لأن GitHub قد يفعّل الإصدارات غير القابلة للتعديل.
