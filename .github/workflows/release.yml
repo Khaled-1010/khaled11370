@@ -5,19 +5,25 @@ on:
     tags:
       - 'v*'
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
 jobs:
   build-and-publish:
     runs-on: windows-latest
-
-    permissions:
-      contents: write
+    timeout-minutes: 60
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
     steps:
       - name: سحب الكود من المستودع
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: تثبيت Node.js 22
         uses: actions/setup-node@v4
@@ -25,10 +31,55 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
+      - name: التحقق من تطابق وسم الإصدار مع package.json
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $expected = "v$($pkg.version)"
+          if ($env:RELEASE_TAG -ne $expected) {
+            throw "الوسم $env:RELEASE_TAG لا يطابق إصدار package.json ($expected)."
+          }
+
+      - name: التأكد من أن المستودع عام
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $visibility = (gh repo view $env:GITHUB_REPOSITORY --json visibility --jq .visibility).Trim()
+          if ($visibility -ne 'PUBLIC') {
+            throw 'المستودع خاص. تحديثات electron-updater تحتاج مستودعًا عامًا، أو استخدم feed عامًا منفصلًا.'
+          }
+
       - name: تثبيت الاعتماديات
         run: npm ci
+
+      - name: تشغيل الاختبارات
+        run: npm test
+
+      - name: فحص TypeScript
+        run: npm run lint
 
       - name: بناء مثبت Windows NSIS ونشره على GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm run dist:win:nsis
+        run: npm run release:win
+
+      - name: إنشاء ملف بصمات SHA256 وإرفاقه بالإصدار
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $files = Get-ChildItem release -File | Where-Object {
+            $_.Name -match '\.(exe|blockmap)$' -or $_.Name -eq 'latest.yml'
+          }
+          if (-not $files) { throw 'لم يتم العثور على ملفات الإصدار في مجلد release.' }
+
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          $lines | Set-Content -Path release/SHA256SUMS.txt -Encoding ascii
+          gh release upload $env:RELEASE_TAG release/SHA256SUMS.txt --clobber

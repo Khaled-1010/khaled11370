@@ -33,3 +33,7 @@ data/
 *.sqlite-wal
 *.sqlite-shm
 
+# Local ERP backups (may contain business data or password hashes)
+erp_backup_*.json
+erp_backup_*.sqlite
+

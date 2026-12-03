@@ -1,4 +1,7 @@
-publisherName: "CN=ERP Warehouse Accounting"
+# تحديثات Electron تُنشر عبر GitHub Releases من مستودع عام.
+# لا يوجد publisherName لأن المثبتات غير موقّعة حاليًا؛ يمرّر main.cjs
+# خيار allowUnsignedUpdates صراحةً. بعد توفير شهادة Authenticode أضف
+# publisherName هنا وفعّل win.verifyUpdateCodeSignature في package.json.
 provider: github
 owner: Khaled-1010
 repo: khaled11370
