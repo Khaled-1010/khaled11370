@@ -61,12 +61,12 @@ jobs:
       - name: فحص TypeScript
         run: npm run lint
 
-      - name: بناء مثبت Windows NSIS ونشره على GitHub Releases
+      - name: بناء مثبت Windows NSIS وإنشاء مسودة الإصدار
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npm run release:win
 
-      - name: إنشاء ملف بصمات SHA256 وإرفاقه بالإصدار
+      - name: إنشاء ملف بصمات SHA256 وإرفاقه بمسودة الإصدار
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -83,3 +83,15 @@ jobs:
           }
           $lines | Set-Content -Path release/SHA256SUMS.txt -Encoding ascii
           gh release upload $env:RELEASE_TAG release/SHA256SUMS.txt --clobber
+
+      - name: نشر الإصدار بعد رفع جميع الملفات
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $isDraft = (gh release view $env:RELEASE_TAG --json isDraft --jq .isDraft).Trim()
+          if ($isDraft -ne 'true') {
+            throw "الإصدار $env:RELEASE_TAG ليس مسودة؛ لا يمكن نشره بأمان."
+          }
+          gh release edit $env:RELEASE_TAG --draft=false --latest

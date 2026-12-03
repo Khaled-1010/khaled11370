@@ -18,7 +18,7 @@ test('package publish config and app-update feed point at the same public GitHub
         provider: 'github',
         owner: 'Khaled-1010',
         repo: 'khaled11370',
-        releaseType: 'release',
+        releaseType: 'draft',
     });
     assert.match(feed, /^provider:\s*github$/m);
     assert.match(feed, /^owner:\s*Khaled-1010$/m);
@@ -46,5 +46,6 @@ test('the release workflow validates the tag and publishes through the release s
     assert.match(workflow, /npm test/);
     assert.match(workflow, /npm run lint/);
     assert.match(workflow, /npm run release:win/);
+    assert.match(workflow, /gh release edit \$env:RELEASE_TAG --draft=false --latest/);
     assert.match(workflow, /contents: write/);
 });
