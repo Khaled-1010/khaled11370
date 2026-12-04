@@ -15,7 +15,15 @@ import type {
     Warehouse,
 } from '../types.ts';
 import { auditSystemIntegrity, repairSystemIntegrity } from '../utils/erpIntegrity.ts';
-import { ensureActiveAdminUser, mergeWithDefaultRoles, type ErpPageId } from '../utils/rbac.ts';
+import {
+    ensureActiveAdminUser,
+    mergeWithDefaultRoles,
+    userCanExportBackup,
+    userCanExportSecurityData,
+    userCanRestoreBackup,
+    userHasPermissions,
+    type ErpPageId,
+} from '../utils/rbac.ts';
 import { normalizeAppSettings } from '../utils/settingsUtils.ts';
 import { appendAuditLog } from '../utils/reportsCatalog.ts';
 import {
@@ -154,7 +162,16 @@ const Backup: React.FC<BackupProps> = ({
     setAllData,
     onResetDefaults,
 }) => {
-    const [selectedExportModules, setSelectedExportModules] = useState<ModuleKey[]>(ALL_MODULES);
+    const canExportBackup = userCanExportBackup(currentUser, roles);
+    const canRestoreBackup = userCanRestoreBackup(currentUser, roles);
+    const canExportSecurityData = userCanExportSecurityData(currentUser, roles);
+    const canRestoreSecurityData = userHasPermissions(currentUser, ['manage_users'], roles);
+    const exportableModules = canExportSecurityData
+        ? ALL_MODULES
+        : ALL_MODULES.filter(key => !['users', 'roles', 'auditLogs'].includes(key));
+    const [selectedExportModules, setSelectedExportModules] = useState<ModuleKey[]>(() =>
+        exportableModules
+    );
     const [exportNote, setExportNote] = useState('');
     const [statusBanner, setStatusBanner] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
@@ -250,8 +267,7 @@ const Backup: React.FC<BackupProps> = ({
             journalEntries,
             vouchers,
             settings,
-            users,
-            roles,
+            ...(canExportSecurityData ? { users, roles } : {}),
         }),
         [
             items,
@@ -293,7 +309,7 @@ const Backup: React.FC<BackupProps> = ({
                     settings,
                     printerProfiles: auxStores.printerProfiles,
                     printHistory: auxStores.printHistory,
-                    auditLogs: auxStores.auditLogs,
+                    ...(canExportSecurityData ? { auditLogs: auxStores.auditLogs } : {}),
                     stocktakingDrafts: auxStores.stocktakingDrafts,
                 },
                 ALL_MODULES
@@ -315,6 +331,7 @@ const Backup: React.FC<BackupProps> = ({
             users,
             roles,
             auxStores,
+            canExportSecurityData,
         ]
     );
 
@@ -445,17 +462,29 @@ const Backup: React.FC<BackupProps> = ({
     };
 
     const toggleExportModule = (key: ModuleKey) => {
+        if (!exportableModules.includes(key)) return;
         setSelectedExportModules(prev =>
             prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]
         );
     };
 
     const handleExportJson = () => {
+        if (!canExportBackup) {
+            showStatus('error', 'صلاحية تصدير النسخ الاحتياطية مطلوبة.');
+            return;
+        }
         if (selectedExportModules.length === 0) {
             showStatus('error', 'يرجى تحديد قسم واحد على الأقل لتصديره.');
             return;
         }
 
+        const exportModules = selectedExportModules.filter(key =>
+            canExportSecurityData || !['users', 'roles', 'auditLogs'].includes(key)
+        );
+        if (exportModules.length === 0) {
+            showStatus('error', 'لا توجد أقسام متاحة للتصدير ضمن صلاحيات حسابك.');
+            return;
+        }
         const partial: Omit<BackupPayload, 'checksum' | 'manifest'> = {
             appName: settings.companyName,
             exportedBy: currentUser?.name || 'النظام',
@@ -463,25 +492,25 @@ const Backup: React.FC<BackupProps> = ({
             exportDate: new Date().toISOString(),
         };
 
-        if (selectedExportModules.includes('items')) partial.items = items;
-        if (selectedExportModules.includes('warehouses')) partial.warehouses = warehouses;
-        if (selectedExportModules.includes('transactions')) partial.transactions = transactions;
-        if (selectedExportModules.includes('suppliers')) partial.suppliers = suppliers;
-        if (selectedExportModules.includes('customers')) partial.customers = customers;
-        if (selectedExportModules.includes('purchaseInvoices')) partial.purchaseInvoices = purchaseInvoices;
-        if (selectedExportModules.includes('salesInvoices')) partial.salesInvoices = salesInvoices;
-        if (selectedExportModules.includes('accounts')) partial.accounts = accounts;
-        if (selectedExportModules.includes('journalEntries')) partial.journalEntries = journalEntries;
-        if (selectedExportModules.includes('vouchers')) partial.vouchers = vouchers;
-        if (selectedExportModules.includes('users')) partial.users = users;
-        if (selectedExportModules.includes('roles')) partial.roles = roles;
-        if (selectedExportModules.includes('settings')) partial.settings = settings;
-        if (selectedExportModules.includes('printerProfiles')) partial.printerProfiles = auxStores.printerProfiles;
-        if (selectedExportModules.includes('printHistory')) partial.printHistory = auxStores.printHistory;
-        if (selectedExportModules.includes('auditLogs')) partial.auditLogs = auxStores.auditLogs;
-        if (selectedExportModules.includes('stocktakingDrafts')) partial.stocktakingDrafts = auxStores.stocktakingDrafts;
+        if (exportModules.includes('items')) partial.items = items;
+        if (exportModules.includes('warehouses')) partial.warehouses = warehouses;
+        if (exportModules.includes('transactions')) partial.transactions = transactions;
+        if (exportModules.includes('suppliers')) partial.suppliers = suppliers;
+        if (exportModules.includes('customers')) partial.customers = customers;
+        if (exportModules.includes('purchaseInvoices')) partial.purchaseInvoices = purchaseInvoices;
+        if (exportModules.includes('salesInvoices')) partial.salesInvoices = salesInvoices;
+        if (exportModules.includes('accounts')) partial.accounts = accounts;
+        if (exportModules.includes('journalEntries')) partial.journalEntries = journalEntries;
+        if (exportModules.includes('vouchers')) partial.vouchers = vouchers;
+        if (exportModules.includes('users') && canExportSecurityData) partial.users = users;
+        if (exportModules.includes('roles') && canExportSecurityData) partial.roles = roles;
+        if (exportModules.includes('settings')) partial.settings = settings;
+        if (exportModules.includes('printerProfiles')) partial.printerProfiles = auxStores.printerProfiles;
+        if (exportModules.includes('printHistory')) partial.printHistory = auxStores.printHistory;
+        if (exportModules.includes('auditLogs') && canExportSecurityData) partial.auditLogs = auxStores.auditLogs;
+        if (exportModules.includes('stocktakingDrafts')) partial.stocktakingDrafts = auxStores.stocktakingDrafts;
 
-        const exportData = finalizeBackupPayload(partial, selectedExportModules);
+        const exportData = finalizeBackupPayload(partial, exportModules);
 
         const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json;charset=utf-8' });
         const url = URL.createObjectURL(blob);
@@ -496,21 +525,30 @@ const Backup: React.FC<BackupProps> = ({
         setStoredValue(LAST_BACKUP_KEY, nowIso, true);
         recordBackupAudit(
             'تصدير نسخة احتياطية',
-            `تم تصدير ${selectedExportModules.length} قسم (${exportData.manifest?.totalRecords ?? 0} سجل) · البصمة: ${exportData.checksum}`
+            `تم تصدير ${exportModules.length} قسم (${exportData.manifest?.totalRecords ?? 0} سجل) · البصمة: ${exportData.checksum}`
         );
         showStatus(
             'success',
-            `تم تصدير النسخة الاحتياطية بنجاح (${formatArabicNumber(selectedExportModules.length)} أقسام) مع بصمة تحقق رقمية.`
+            `تم تصدير النسخة الاحتياطية بنجاح (${formatArabicNumber(exportModules.length)} أقسام) مع بصمة تحقق رقمية.`
         );
     };
 
     const handleDownloadSnapshot = (snap: LocalSnapshot) => {
-        const finalized = snap.payload.checksum
-            ? snap.payload
-            : finalizeBackupPayload(
-                  snap.payload,
-                  ALL_MODULES.filter(k => snap.payload[k] !== undefined)
-              );
+        if (!canExportBackup) {
+            showStatus('error', 'صلاحية تصدير النسخ الاحتياطية مطلوبة.');
+            return;
+        }
+        const { checksum: _checksum, manifest: _manifest, ...partial } = snap.payload;
+        if (!canExportSecurityData) {
+            delete partial.users;
+            delete partial.roles;
+            delete partial.auditLogs;
+        }
+        const modules = ALL_MODULES.filter(
+            key => partial[key] !== undefined &&
+                (canExportSecurityData || !['users', 'roles', 'auditLogs'].includes(key))
+        );
+        const finalized = finalizeBackupPayload(partial, modules);
         const blob = new Blob([JSON.stringify(finalized, null, 2)], { type: 'application/json;charset=utf-8' });
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
@@ -529,6 +567,13 @@ const Backup: React.FC<BackupProps> = ({
         if (!result.valid || !result.payload) {
             showStatus('error', result.error || 'ملف النسخة الاحتياطية غير صالح.');
             return;
+        }
+        if (!canRestoreBackup) {
+            showStatus('error', 'صلاحية استعادة النسخ الاحتياطية مطلوبة.');
+            return;
+        }
+        if (!canRestoreSecurityData) {
+            result.availableKeys = result.availableKeys.filter(key => !['users', 'roles', 'auditLogs'].includes(key));
         }
         const sim = simulateRestoredSystemState(
             currentCoreState,
@@ -554,6 +599,10 @@ const Backup: React.FC<BackupProps> = ({
         const file = e.target.files?.[0];
         e.target.value = '';
         if (!file) return;
+        if (!canRestoreBackup) {
+            showStatus('error', 'صلاحية استعادة النسخ الاحتياطية مطلوبة.');
+            return;
+        }
 
         const reader = new FileReader();
         reader.onload = event => {
@@ -665,6 +714,10 @@ const Backup: React.FC<BackupProps> = ({
     };
 
     const handleConfirmImport = () => {
+        if (!canRestoreBackup) {
+            showStatus('error', 'صلاحية استعادة النسخ الاحتياطية مطلوبة.');
+            return;
+        }
         if (!pendingImport || pendingImport.selectedKeys.length === 0) {
             showStatus('error', 'يرجى تحديد قسم واحد على الأقل للاستعادة.');
             return;
@@ -696,15 +749,26 @@ const Backup: React.FC<BackupProps> = ({
     };
 
     const handleRestoreSnapshot = (snap: LocalSnapshot) => {
+        if (!canRestoreBackup) {
+            showStatus('error', 'صلاحية استعادة النسخ الاحتياطية مطلوبة.');
+            return;
+        }
         const validation = validateBackupPayload(snap.payload);
         if (!validation.valid || !validation.payload) {
             showStatus('error', 'بيانات اللقطة غير صالحة.');
             setConfirmSnapshotRestoreId(null);
             return;
         }
+        const keysToRestore = canRestoreSecurityData
+            ? validation.availableKeys
+            : validation.availableKeys.filter(key => !['users', 'roles', 'auditLogs'].includes(key));
+        if (keysToRestore.length === 0) {
+            showStatus('error', 'لا تحتوي اللقطة على أقسام يمكن لحسابك استعادتها.');
+            return;
+        }
         commitRestore(
             validation.payload,
-            validation.availableKeys,
+            keysToRestore,
             'replace',
             true,
             `أمان قبل استعادة اللقطة: ${snap.label}`,
@@ -723,6 +787,10 @@ const Backup: React.FC<BackupProps> = ({
     };
 
     const handleFactoryReset = () => {
+        if (!canRestoreBackup) {
+            showStatus('error', 'صلاحية استعادة النسخ الاحتياطية مطلوبة.');
+            return;
+        }
         createLocalSnapshot('أمان قبل إعادة تهيئة بيانات التشغيل', 'auto');
         recordBackupAudit('إعادة تهيئة بيانات التشغيل', 'تم مسح بيانات التشغيل وإعادة إعدادات المنشأة؛ بقيت حسابات المستخدمين والأدوار كما هي.', 'تنبيه');
         onResetDefaults();
@@ -733,6 +801,10 @@ const Backup: React.FC<BackupProps> = ({
     };
 
     const handleRunAutoRepair = () => {
+        if (!canRestoreBackup) {
+            showStatus('error', 'صلاحية تعديل البيانات مطلوبة لتنفيذ الإصلاح التلقائي.');
+            return;
+        }
         createLocalSnapshot('أمان قبل إصلاح ترابط البيانات', 'auto');
         const { nextState, actions } = repairSystemIntegrity(currentCoreState);
 
@@ -799,6 +871,10 @@ const Backup: React.FC<BackupProps> = ({
     };
 
     const handleExportSqliteBinary = async () => {
+        if (!canExportBackup || !canExportSecurityData) {
+            showStatus('error', 'صلاحية تصدير النسخ الاحتياطية وبيانات الأمان مطلوبة.');
+            return;
+        }
         setIsDbBusy(true);
         try {
             const res = await exportSqliteDatabaseFile();
@@ -822,6 +898,10 @@ const Backup: React.FC<BackupProps> = ({
     };
 
     const handleImportSqliteBinaryElectron = async () => {
+        if (!canRestoreBackup) {
+            showStatus('error', 'صلاحية استعادة النسخ الاحتياطية مطلوبة.');
+            return;
+        }
         setIsDbBusy(true);
         try {
             const res = await importSqliteDatabaseFileElectron();
@@ -1178,12 +1258,12 @@ const Backup: React.FC<BackupProps> = ({
                                 type="button"
                                 onClick={() =>
                                     setSelectedExportModules(
-                                        selectedExportModules.length === ALL_MODULES.length ? [] : ALL_MODULES
+                                        selectedExportModules.length === exportableModules.length ? [] : exportableModules
                                     )
                                 }
                                 className="text-xs font-medium text-indigo-400 hover:text-indigo-300 whitespace-nowrap shrink-0"
                             >
-                                {selectedExportModules.length === ALL_MODULES.length ? 'إلغاء تحديد الكل' : 'تحديد الكل'}
+                                {selectedExportModules.length === exportableModules.length ? 'إلغاء تحديد الكل' : 'تحديد الكل'}
                             </button>
                         </div>
 
@@ -1193,7 +1273,11 @@ const Backup: React.FC<BackupProps> = ({
                                 <button
                                     key={preset.id}
                                     type="button"
-                                    onClick={() => setSelectedExportModules(preset.modules)}
+                                    onClick={() =>
+                                        setSelectedExportModules(
+                                            preset.modules.filter(key => exportableModules.includes(key))
+                                        )
+                                    }
                                     className="px-2.5 py-1 rounded-md bg-gray-900 hover:bg-gray-700 border border-gray-700 text-[11px] text-gray-300 hover:text-white transition-colors"
                                 >
                                     {preset.label}
@@ -1221,6 +1305,7 @@ const Backup: React.FC<BackupProps> = ({
                                                     type="checkbox"
                                                     checked={checked}
                                                     onChange={() => toggleExportModule(key)}
+                                                    disabled={!exportableModules.includes(key)}
                                                     className="rounded border-gray-600 bg-gray-800 text-indigo-600 focus:ring-indigo-500"
                                                 />
                                                 <span>{MODULE_LABELS[key]}</span>
@@ -1254,6 +1339,7 @@ const Backup: React.FC<BackupProps> = ({
                                                     type="checkbox"
                                                     checked={checked}
                                                     onChange={() => toggleExportModule(key)}
+                                                    disabled={!exportableModules.includes(key)}
                                                     className="rounded border-gray-600 bg-gray-800 text-emerald-600 focus:ring-emerald-500"
                                                 />
                                                 <span>{MODULE_LABELS[key]}</span>

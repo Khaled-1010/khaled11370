@@ -45,14 +45,36 @@ const KNOWN_LEGACY_KEYS = [
 
 const memoryCache = new Map<string, unknown>();
 const pendingWrites = new Map<string, unknown>();
+const storeRevisions = new Map<string, number>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let flushPromise: Promise<void> | null = null;
+let consecutiveStorageFailures = 0;
+let storageWritesBlocked = false;
 
 // Held strictly in JS memory (never written to localStorage/sessionStorage)
 let inMemoryServerToken: string | null = null;
 let detectedMode: StorageBackendMode = 'browser-local';
 let lastKnownDbStats: ElectronDbStats | null = null;
 let hydrateInFlight: Promise<StorageBootstrapInfo> | null = null;
+
+function updateStoreRevisions(value: unknown): void {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+    for (const [key, revision] of Object.entries(value)) {
+        if (Number.isSafeInteger(revision) && (revision as number) >= 0) {
+            storeRevisions.set(key, revision as number);
+        }
+    }
+}
+
+function replaceStoreRevisions(value: unknown): void {
+    storeRevisions.clear();
+    updateStoreRevisions(value);
+}
+
+function notifyStorageProblem(type: 'conflict' | 'error' | 'auth', message: string): void {
+    if (typeof window === 'undefined') return;
+    window.dispatchEvent(new CustomEvent('erp:storage-problem', { detail: { type, message } }));
+}
 
 async function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit, timeoutMs = 6000): Promise<globalThis.Response> {
     if (typeof AbortController === 'undefined') {
@@ -187,6 +209,12 @@ export async function flushStorageWrites(keepalive = false): Promise<void> {
         clearTimeout(flushTimer);
         flushTimer = null;
     }
+    if (flushPromise) {
+        await flushPromise;
+        if (pendingWrites.size > 0) return flushStorageWrites(keepalive);
+        return;
+    }
+    if (storageWritesBlocked) return;
     if (pendingWrites.size === 0) return;
 
     const batch: Record<string, unknown> = {};
@@ -195,30 +223,83 @@ export async function flushStorageWrites(keepalive = false): Promise<void> {
     }
     pendingWrites.clear();
 
+    const requeueBatch = () => {
+        for (const [k, v] of Object.entries(batch)) {
+            if (!pendingWrites.has(k)) pendingWrites.set(k, v);
+        }
+    };
+
     const run = async () => {
         if (typeof window !== 'undefined' && window.electronStorage?.isElectron) {
             await window.electronStorage.setBatch(batch);
+            consecutiveStorageFailures = 0;
             return;
         }
         if (detectedMode === 'node-sqlite') {
+            const expectedRevisions = Object.fromEntries(
+                Object.keys(batch).map((key) => [key, storeRevisions.get(key) ?? 0])
+            );
             const res = await fetch('/api/storage/batch', {
                 method: 'POST',
                 credentials: 'include',
                 keepalive,
                 headers: serverHeaders(true),
-                body: JSON.stringify({ entries: batch }),
+                body: JSON.stringify({ entries: batch, expectedRevisions }),
             });
-            if (!res.ok && res.status !== 401) {
-                // Re-queue on transient error
-                for (const [k, v] of Object.entries(batch)) {
-                    if (!pendingWrites.has(k)) pendingWrites.set(k, v);
-                }
+            if (res.status === 409) {
+                requeueBatch();
+                storageWritesBlocked = true;
+                consecutiveStorageFailures = 0;
+                notifyStorageProblem(
+                    'conflict',
+                    'حُفظ تعديل من جلسة أخرى أولاً. لم يُستبدل ذلك التعديل؛ أعد تحميل الصفحة ثم كرر عملك.'
+                );
+                return;
             }
+            if (res.status === 401) {
+                requeueBatch();
+                storageWritesBlocked = true;
+                consecutiveStorageFailures = 0;
+                notifyStorageProblem('auth', 'انتهت الجلسة قبل تأكيد الحفظ. سجّل الدخول مجددًا وتحقق من البيانات.');
+                return;
+            }
+            if (res.status === 428) {
+                requeueBatch();
+                storageWritesBlocked = true;
+                consecutiveStorageFailures = 0;
+                notifyStorageProblem(
+                    'error',
+                    'رفض الخادم الحفظ لغياب إصدار البيانات المتوقع. أعد تحميل التطبيق أو حدّث نسخته قبل المتابعة.'
+                );
+                return;
+            }
+            if (!res.ok) {
+                requeueBatch();
+                consecutiveStorageFailures += 1;
+                notifyStorageProblem('error', 'تعذر تأكيد حفظ البيانات. ستتم إعادة المحاولة تلقائيًا.');
+                return;
+            }
+            const result = await res.json() as { revisions?: Record<string, number> };
+            updateStoreRevisions(result.revisions);
+            consecutiveStorageFailures = 0;
         }
     };
 
-    flushPromise = run().finally(() => {
+    flushPromise = run().catch((error: unknown) => {
+        requeueBatch();
+        consecutiveStorageFailures += 1;
+        notifyStorageProblem(
+            'error',
+            error instanceof Error
+                ? `تعذر الاتصال بقاعدة البيانات؛ لم يُؤكد الحفظ. ${error.message}`
+                : 'تعذر الاتصال بقاعدة البيانات؛ لم يُؤكد الحفظ.'
+        );
+    }).finally(() => {
         flushPromise = null;
+        if (pendingWrites.size > 0 && consecutiveStorageFailures <= 3) {
+            if (flushTimer) clearTimeout(flushTimer);
+            flushTimer = setTimeout(() => void flushStorageWrites(), 1000 * consecutiveStorageFailures);
+        }
     });
     await flushPromise;
 }
@@ -238,6 +319,7 @@ export function setStoredValue(key: string, value: unknown, immediate = false): 
     ) {
         return;
     }
+    consecutiveStorageFailures = 0;
     pendingWrites.set(key, value);
     if (immediate) {
         void flushStorageWrites();
@@ -263,11 +345,29 @@ export function removeStoredValue(key: string): void {
     }
     if (detectedMode === 'node-sqlite') {
         if (key === 'erp_auth' || key === 'erp_current_user_id' || key === 'erp_active_report_user_id') return;
+        const expectedRevision = storeRevisions.get(key) ?? 0;
         void fetch('/api/storage/remove', {
             method: 'POST',
             credentials: 'include',
             headers: serverHeaders(true),
-            body: JSON.stringify({ key }),
+            body: JSON.stringify({ key, expectedRevision }),
+        }).then(async (res) => {
+            if (res.status === 409) {
+                notifyStorageProblem('conflict', 'لم يُحذف القسم لأن مستخدمًا آخر عدّله. أعد تحميل الصفحة ثم أعد المحاولة.');
+            } else if (res.status === 401) {
+                notifyStorageProblem('auth', 'انتهت الجلسة قبل تأكيد الحذف. سجّل الدخول مجددًا.');
+            } else if (!res.ok) {
+                notifyStorageProblem('error', 'تعذر تأكيد حذف البيانات من قاعدة البيانات.');
+            } else {
+                storeRevisions.delete(key);
+            }
+        }).catch((error: unknown) => {
+            notifyStorageProblem(
+                'error',
+                error instanceof Error
+                    ? `تعذر الاتصال بقاعدة البيانات؛ لم يُؤكد الحذف. ${error.message}`
+                    : 'تعذر الاتصال بقاعدة البيانات؛ لم يُؤكد الحذف.'
+            );
         });
     }
 }
@@ -331,7 +431,10 @@ async function runHydrateStorageEngine(): Promise<StorageBootstrapInfo> {
                 requiresSetup?: boolean;
                 dbPath?: string;
                 sizeBytes?: number;
+                revisionByKey?: Record<string, number>;
             };
+            replaceStoreRevisions(boot.revisionByKey);
+            storageWritesBlocked = false;
             if (boot.token) {
                 inMemoryServerToken = boot.token;
             }
@@ -378,8 +481,11 @@ export async function loadAllFromNodeSqlite(): Promise<Record<string, unknown>> 
         stores: Record<string, unknown>;
         dbPath?: string;
         sizeBytes?: number;
+        revisionByKey?: Record<string, number>;
         sessionContext?: { user?: Omit<User, 'passwordHash'>; role?: Role | null };
     };
+    replaceStoreRevisions(data.revisionByKey);
+    storageWritesBlocked = false;
 
     if (!('erp_items' in data.stores)) {
         const legacy = collectLegacyLocalStorageEntries();
@@ -398,8 +504,11 @@ export async function loadAllFromNodeSqlite(): Promise<Record<string, unknown>> 
             if (reloaded.ok) {
                 const reloadedJson = (await reloaded.json()) as {
                     stores: Record<string, unknown>;
+                    revisionByKey?: Record<string, number>;
                     sessionContext?: { user?: Omit<User, 'passwordHash'>; role?: Role | null };
                 };
+                replaceStoreRevisions(reloadedJson.revisionByKey);
+                storageWritesBlocked = false;
                 for (const [k, v] of Object.entries(reloadedJson.stores)) {
                     mirrorStoreIntoCache(k, v);
                 }

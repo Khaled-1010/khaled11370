@@ -77,6 +77,8 @@ const DEFAULT_ADMIN_ROLE = {
 const PASSWORD_HASH_ITERATIONS = 310000;
 const LOGIN_ATTEMPT_LIMIT = 8;
 const LOGIN_ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
+const LOCKOUT_THRESHOLD = 5;
+const LOCKOUT_DURATION_MS = 30 * 60 * 1000; // 30 دقيقة
 const STORE_PERMISSIONS = Object.freeze({
     erp_items: ['manage_items'],
     erp_warehouses: ['manage_warehouses'],
@@ -170,6 +172,53 @@ function recordFailedLogin(username) {
     } else {
         current.count += 1;
     }
+}
+
+function isAccountLocked(user) {
+    if (!user) return { locked: false };
+    if (!user.lockedUntil) return { locked: false };
+    const lockTime = new Date(user.lockedUntil).getTime();
+    if (isNaN(lockTime)) return { locked: false };
+    if (Date.now() >= lockTime) {
+        return { locked: false, lockedUntil: null };
+    }
+    return { locked: true, lockedUntil: user.lockedUntil };
+}
+
+function recordFailedLoginToDb(username) {
+    const engine = getDbEngine();
+    const stored = engine.getItem('erp_users');
+    if (!stored.found || !Array.isArray(stored.value)) return;
+    const users = stored.value;
+    const matched = users.find((u) => (u.username || u.id).trim().toLowerCase() === username.trim().toLowerCase());
+    if (!matched) return;
+    const attempts = Number(matched.failedLoginAttempts || 0) + 1;
+    const now = Date.now();
+    let lockedUntil = null;
+    if (attempts >= LOCKOUT_THRESHOLD) {
+        lockedUntil = new Date(now + LOCKOUT_DURATION_MS).toISOString();
+    }
+    const updatedUsers = users.map((u) => {
+        if (u.id === matched.id || (u.username && u.username.toLowerCase() === matched.username?.toLowerCase())) {
+            return { ...u, failedLoginAttempts: attempts, lockedUntil };
+        }
+        return u;
+    });
+    engine.setItem('erp_users', updatedUsers);
+}
+
+function resetFailedLoginAttempts(userId) {
+    const engine = getDbEngine();
+    const stored = engine.getItem('erp_users');
+    if (!stored.found || !Array.isArray(stored.value)) return;
+    const users = stored.value;
+    const updatedUsers = users.map((u) => {
+        if (u.id === userId) {
+            return { ...u, failedLoginAttempts: 0, lockedUntil: null };
+        }
+        return u;
+    });
+    engine.setItem('erp_users', updatedUsers);
 }
 
 let mainWindow = null;
@@ -594,17 +643,27 @@ function registerSecureIpcHandlers() {
         if (!username || !password) throw new Error('CREDENTIALS_REQUIRED');
         if (isLoginRateLimited(username)) throw new Error('LOGIN_RATE_LIMITED');
         const users = getAuthUsers();
+        const lockedUser = users.find((entry) => (entry.username || entry.id).trim().toLowerCase() === username);
+        if (lockedUser) {
+            const lockStatus = isAccountLocked(lockedUser);
+            if (lockStatus.locked) {
+                throw new Error('ACCOUNT_LOCKED');
+            }
+        }
         const user = users.find((entry) => (entry.username || entry.id).trim().toLowerCase() === username);
         if (!user || user.isActive === false) {
             recordFailedLogin(username);
+            recordFailedLoginToDb(username);
             throw new Error('INVALID_CREDENTIALS');
         }
         const result = verifyPasswordHash(password, user.passwordHash);
         if (!result.valid) {
             recordFailedLogin(username);
+            recordFailedLoginToDb(username);
             throw new Error(user.passwordHash ? 'INVALID_CREDENTIALS' : 'PASSWORD_NOT_SET');
         }
         loginAttempts.delete(username);
+        resetFailedLoginAttempts(user.id);
 
         const updatedUser = {
             ...user,

@@ -11,6 +11,9 @@ import type { Permission, Role, User } from './types.ts';
 import {
   DEFAULT_SYSTEM_ROLES,
   isSecuritySensitiveStoreKey,
+  userCanExportBackup,
+  userCanExportSecurityData,
+  userCanRestoreBackup,
   userHasAnyPermission,
   userHasPermissions,
 } from './utils/rbac.ts';
@@ -75,10 +78,19 @@ const REQUESTED_PORT =
     : PARSED_ENV_PORT;
 const isProduction = process.env.NODE_ENV === 'production';
 const SESSION_SECRET = configuredSessionSecret || crypto.randomBytes(32).toString('hex');
+if (isProduction && !configuredSessionSecret) {
+  console.error(
+    'FATAL: Production mode requires a fixed SESSION_SECRET environment variable. ' +
+    'A random secret will invalidate all sessions on restart.',
+  );
+  process.exit(1);
+}
 const SESSION_COOKIE_NAME = 'erp_sid';
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const LOGIN_ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_ATTEMPT_LIMIT = 8;
+const LOCKOUT_THRESHOLD = 5;
+const LOCKOUT_DURATION_MS = 30 * 60 * 1000; // 30 دقيقة
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 const configuredDbPath = process.env.ERP_DB_PATH?.trim();
 const nodeDbPath = configuredDbPath
@@ -176,20 +188,23 @@ function rotateSecurityEpoch(): string {
 }
 
 function signSessionToken(userId: string): string {
+  const sessionId = crypto.randomBytes(24).toString('base64url');
+  const expiresAt = Date.now() + SESSION_TTL_MS;
   const payload = Buffer.from(
     JSON.stringify({
       uid: userId,
-      exp: Date.now() + SESSION_TTL_MS,
+      exp: expiresAt,
       epoch: getSecurityEpoch(),
-      nonce: crypto.randomBytes(8).toString('hex'),
+      sid: sessionId,
     }),
     'utf8'
   ).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  sqliteDb.createSession(sessionId, userId, expiresAt);
   return `${payload}.${sig}`;
 }
 
-function verifySessionToken(token: string | undefined): { userId: string } | null {
+function verifySessionToken(token: string | undefined): { userId: string; sessionId: string } | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -206,8 +221,15 @@ function verifySessionToken(token: string | undefined): { userId: string } | nul
       uid?: string;
       exp?: number;
       epoch?: string;
+      sid?: string;
     };
-    if (!parsed.uid || !parsed.exp || Date.now() > parsed.exp) {
+    if (
+      !parsed.uid ||
+      !parsed.sid ||
+      !Number.isSafeInteger(parsed.exp) ||
+      Date.now() > parsed.exp ||
+      !sqliteDb.isSessionActive(parsed.sid, parsed.uid, parsed.exp)
+    ) {
       return null;
     }
     // الرموز القديمة بدون epoch تظل صالحة فقط ما لم تُدوَّر الجلسات بعد استعادة أمنية.
@@ -215,7 +237,7 @@ function verifySessionToken(token: string | undefined): { userId: string } | nul
     if (parsed.epoch !== undefined ? parsed.epoch !== currentEpoch : currentEpoch !== '0') {
       return null;
     }
-    return { userId: parsed.uid };
+    return { userId: parsed.uid, sessionId: parsed.sid };
   } catch {
     return null;
   }
@@ -338,6 +360,7 @@ function isLoginRateLimited(key: string): boolean {
   return attempt.count >= LOGIN_ATTEMPT_LIMIT;
 }
 
+
 function recordFailedLogin(key: string): void {
   const now = Date.now();
   for (const [attemptKey, attempt] of loginAttempts) {
@@ -349,6 +372,47 @@ function recordFailedLogin(key: string): void {
     return;
   }
   current.count += 1;
+}
+
+function isAccountLocked(user: User | null | undefined): { locked: boolean; lockedUntil?: string | null } {
+  if (!user) return { locked: false };
+  if (!user.lockedUntil) return { locked: false };
+  const lockTime = new Date(user.lockedUntil).getTime();
+  if (isNaN(lockTime)) return { locked: false };
+  if (Date.now() >= lockTime) {
+    return { locked: false, lockedUntil: null };
+  }
+  return { locked: true, lockedUntil: user.lockedUntil };
+}
+
+function recordFailedLoginToDb(username: string): void {
+  const users = getDbUsers();
+  const matched = users.find((u) => (u.username || u.id).trim().toLowerCase() === username.trim().toLowerCase());
+  if (!matched) return;
+  const attempts = Number(matched.failedLoginAttempts || 0) + 1;
+  const now = Date.now();
+  let lockedUntil: string | null = null;
+  if (attempts >= LOCKOUT_THRESHOLD) {
+    lockedUntil = new Date(now + LOCKOUT_DURATION_MS).toISOString();
+  }
+  const updatedUsers = users.map((u) => {
+    if (u.id === matched.id || (u.username && u.username.toLowerCase() === matched.username?.toLowerCase())) {
+      return { ...u, failedLoginAttempts: attempts, lockedUntil };
+    }
+    return u;
+  });
+  sqliteDb.setItem('erp_users', updatedUsers);
+}
+
+function resetFailedLoginAttempts(userId: string): void {
+  const users = getDbUsers();
+  const updatedUsers = users.map((u) => {
+    if (u.id === userId) {
+      return { ...u, failedLoginAttempts: 0, lockedUntil: null };
+    }
+    return u;
+  });
+  sqliteDb.setItem('erp_users', updatedUsers);
 }
 
 function getDbUsers(): User[] {
@@ -426,8 +490,8 @@ const STORE_PERMISSIONS: Partial<Record<string, Permission[]>> = {
   erp_printer_profiles: ['manage_settings'],
   erp_printed_documents: ['view_dashboard'],
   erp_audit_logs: ['manage_users'],
-  erp_backup_snapshots: ['manage_backup'],
-  erp_last_backup_at: ['manage_backup'],
+  erp_backup_snapshots: ['manage_backup', 'export_backup', 'restore_backup'],
+  erp_last_backup_at: ['manage_backup', 'export_backup', 'restore_backup'],
   erp_email_alert_sent_log: ['view_dashboard'],
   erp_read_notifications: ['view_dashboard'],
 };
@@ -450,17 +514,19 @@ function preservePasswordHashes(key: string, value: unknown): unknown {
 }
 
 function canCallerReadStore(caller: User, roles: Role[], key: string): boolean {
+  const canExportBackup = userCanExportBackup(caller, roles);
   if (isSecuritySensitiveStoreKey(key)) {
+    if (userCanExportSecurityData(caller, roles)) return true;
     return userHasPermissions(caller, ['manage_users'], roles);
   }
   if (['erp_settings', 'erp_printer_profiles', 'erp_printed_documents'].includes(key)) return true;
   if (key === 'erp_items') {
-    return userHasAnyPermission(caller, [
+    return canExportBackup || userHasAnyPermission(caller, [
       'manage_items', 'manage_transactions', 'perform_stocktaking', 'manage_sales', 'manage_purchases',
     ], roles);
   }
   if (key === 'erp_warehouses') {
-    return userHasAnyPermission(caller, [
+    return canExportBackup || userHasAnyPermission(caller, [
       'manage_warehouses', 'manage_transactions', 'perform_stocktaking', 'manage_items',
       'manage_sales', 'manage_purchases',
     ], roles);
@@ -468,7 +534,10 @@ function canCallerReadStore(caller: User, roles: Role[], key: string): boolean {
   const reportPrefs = /^erp_report_prefs_([a-zA-Z0-9_-]{1,64})$/.exec(key);
   if (reportPrefs) return reportPrefs[1] === caller.id || userHasPermissions(caller, ['manage_users'], roles);
   const required = STORE_PERMISSIONS[key];
-  return Boolean(required && userHasAnyPermission(caller, [...required, 'manage_backup'], roles));
+  return Boolean(
+    (required && userHasAnyPermission(caller, required, roles)) ||
+    (required && userCanExportBackup(caller, roles))
+  );
 }
 
 function redactStoreValue(caller: User, roles: Role[], key: string, value: unknown): unknown {
@@ -479,18 +548,178 @@ function redactStoreValue(caller: User, roles: Role[], key: string, value: unkno
       return safeUser;
     });
   }
+  if (key === 'erp_backup_snapshots' && Array.isArray(value) && !userCanExportSecurityData(caller, roles)) {
+    return value.map((snapshot) => {
+      if (!snapshot || typeof snapshot !== 'object') return snapshot;
+      const record = snapshot as Record<string, unknown>;
+      if (!record.payload || typeof record.payload !== 'object' || Array.isArray(record.payload)) return snapshot;
+      const payload = record.payload as Record<string, unknown>;
+      const hiddenCount = ['users', 'roles', 'auditLogs'].reduce((count, module) =>
+        count + (Array.isArray(payload[module]) ? (payload[module] as unknown[]).length : 0), 0);
+      const {
+        users: _users,
+        roles: _roles,
+        auditLogs: _auditLogs,
+        checksum: _checksum,
+        manifest: _manifest,
+        ...safePayload
+      } = payload;
+      return {
+        ...record,
+        totalRecords: typeof record.totalRecords === 'number'
+          ? Math.max(0, record.totalRecords - hiddenCount)
+          : record.totalRecords,
+        payload: safePayload,
+      };
+    });
+  }
+  const warehouseIds = Array.isArray(caller.allowedWarehouseIds) && caller.allowedWarehouseIds.length > 0
+    ? new Set(caller.allowedWarehouseIds)
+    : null;
+  if (key === 'erp_stocktaking_drafts' && value && typeof value === 'object' && !Array.isArray(value) && warehouseIds) {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .filter(([warehouseId]) => warehouseIds.has(warehouseId))
+    );
+  }
+  if (key === 'erp_warehouses' && Array.isArray(value) && warehouseIds) {
+    return value.filter((warehouse) => warehouse && warehouseIds.has((warehouse as { id?: string }).id || ''));
+  }
   if (
-    key !== 'erp_items' ||
-    userHasAnyPermission(caller, ['view_item_costs', 'manage_backup'], roles) ||
-    !Array.isArray(value)
+    ['erp_transactions', 'erp_purchase_invoices', 'erp_sales_invoices'].includes(key) &&
+    Array.isArray(value) &&
+    warehouseIds
   ) {
+    return value.filter((record) =>
+      record && warehouseIds.has((record as { warehouseId?: string }).warehouseId || '')
+    );
+  }
+  if (key !== 'erp_items' || !Array.isArray(value)) {
     return value;
   }
   return value.map((item) => {
     if (!item || typeof item !== 'object') return item;
-    const { purchasePrice: _omitPurchasePrice, ...visibleItem } = item as Record<string, unknown>;
+    const record = item as Record<string, unknown>;
+    const canSeeCosts = userHasAnyPermission(caller, ['view_item_costs'], roles) ||
+      userCanExportBackup(caller, roles);
+    const visibleItem = { ...record };
+    if (!canSeeCosts) delete visibleItem.purchasePrice;
+    if (warehouseIds && visibleItem.stock && typeof visibleItem.stock === 'object' && !Array.isArray(visibleItem.stock)) {
+      visibleItem.stock = Object.fromEntries(
+        Object.entries(visibleItem.stock as Record<string, unknown>)
+          .filter(([warehouseId]) => warehouseIds.has(warehouseId))
+      );
+    }
     return visibleItem;
   });
+}
+
+function mergeScopedStoreValue(caller: User, roles: Role[], key: string, incoming: unknown): unknown {
+  const allowedWarehouseIds = Array.isArray(caller.allowedWarehouseIds) && caller.allowedWarehouseIds.length > 0
+    ? new Set(caller.allowedWarehouseIds)
+    : null;
+  if (!allowedWarehouseIds) {
+    if (key === 'erp_items' && Array.isArray(incoming) && !userHasAnyPermission(caller, ['view_item_costs'], roles)) {
+      const current = sqliteDb.getItem('erp_items');
+      const existing = current.found && Array.isArray(current.value) ? current.value as Record<string, unknown>[] : [];
+      const currentById = new Map(existing.map((item) => [item.id, item]));
+      return (incoming as Record<string, unknown>[]).map((item) => {
+        const stored = currentById.get(item.id);
+        return stored && !Object.prototype.hasOwnProperty.call(item, 'purchasePrice')
+          ? { ...item, purchasePrice: stored.purchasePrice }
+          : item;
+      });
+    }
+    return incoming;
+  }
+
+  const stored = sqliteDb.getItem(key);
+  if (
+    key === 'erp_stocktaking_drafts' &&
+    incoming &&
+    typeof incoming === 'object' &&
+    !Array.isArray(incoming)
+  ) {
+    const currentDrafts = stored.found && stored.value && typeof stored.value === 'object'
+      ? stored.value as Record<string, unknown>
+      : {};
+    const submittedDrafts = incoming as Record<string, unknown>;
+    return {
+      ...currentDrafts,
+      ...Object.fromEntries(
+        Object.entries(submittedDrafts).filter(([warehouseId]) => allowedWarehouseIds.has(warehouseId))
+      ),
+    };
+  }
+  if (!Array.isArray(incoming)) return incoming;
+  const existing = stored.found && Array.isArray(stored.value)
+    ? stored.value as Record<string, unknown>[]
+    : [];
+  const submitted = incoming as Record<string, unknown>[];
+  const existingById = new Map(existing.map((record) => [record.id, record]));
+
+  if (key === 'erp_items') {
+    const submittedIds = new Set(submitted.map((item) => item.id));
+    const merged: Record<string, unknown>[] = submitted.map((item): Record<string, unknown> => {
+      const storedItem = existingById.get(item.id);
+      if (!storedItem) {
+        return {
+          ...item,
+          stock: Object.fromEntries(
+            Object.entries((item.stock && typeof item.stock === 'object' ? item.stock : {}) as Record<string, unknown>)
+              .filter(([warehouseId]) => allowedWarehouseIds.has(warehouseId))
+          ),
+        };
+      }
+      const storedStock = storedItem.stock && typeof storedItem.stock === 'object'
+        ? storedItem.stock as Record<string, unknown>
+        : {};
+      const incomingStock = item.stock && typeof item.stock === 'object'
+        ? item.stock as Record<string, unknown>
+        : {};
+      const protectedStock = Object.fromEntries(
+        Object.entries(storedStock).filter(([warehouseId]) => !allowedWarehouseIds.has(warehouseId))
+      );
+      return {
+        ...item,
+        ...(!userHasAnyPermission(caller, ['view_item_costs'], roles) &&
+          !Object.prototype.hasOwnProperty.call(item, 'purchasePrice')
+          ? { purchasePrice: storedItem.purchasePrice }
+          : {}),
+        stock: {
+          ...protectedStock,
+          ...Object.fromEntries(
+            Object.entries(incomingStock).filter(([warehouseId]) => allowedWarehouseIds.has(warehouseId))
+          ),
+        },
+      };
+    });
+    for (const storedItem of existing) {
+      if (submittedIds.has(storedItem.id)) continue;
+      const stock = storedItem.stock && typeof storedItem.stock === 'object'
+        ? storedItem.stock as Record<string, unknown>
+        : {};
+      if (Object.entries(stock).some(([warehouseId, quantity]) =>
+        !allowedWarehouseIds.has(warehouseId) && Number(quantity) !== 0
+      )) {
+        merged.push(storedItem);
+      }
+    }
+    return merged;
+  }
+
+  const isAllowedRecord = (record: Record<string, unknown>) => {
+    const warehouseId = key === 'erp_warehouses' ? record.id : record.warehouseId;
+    return typeof warehouseId === 'string' && allowedWarehouseIds.has(warehouseId);
+  };
+  const scopedSubmitted = submitted.filter((record) => {
+    if (!isAllowedRecord(record)) return false;
+    const previous = existingById.get(record.id);
+    return !previous || isAllowedRecord(previous);
+  });
+  const scopedIds = new Set(scopedSubmitted.map((record) => record.id));
+  const preservedOutsideScope = existing.filter((record) => !isAllowedRecord(record));
+  return [...scopedSubmitted, ...preservedOutsideScope.filter((record) => !scopedIds.has(record.id))];
 }
 
 function canAppendAuditLogs(caller: User, value: unknown): boolean {
@@ -530,7 +759,10 @@ function canCallerMutateStoreKey(caller: User, roles: Role[], key: string, value
   const reportPrefs = /^erp_report_prefs_([a-zA-Z0-9_-]{1,64})$/.exec(key);
   if (reportPrefs) return reportPrefs[1] === caller.id || userHasAnyPermission(caller, ['manage_users'], roles);
   const required = STORE_PERMISSIONS[key];
-  return Boolean(required && userHasAnyPermission(caller, [...required, 'manage_backup'], roles));
+  return Boolean(
+    (required && userHasAnyPermission(caller, required, roles)) ||
+    (required && userCanRestoreBackup(caller, roles))
+  );
 }
 
 async function startServer() {
@@ -548,6 +780,7 @@ async function startServer() {
     const stats = sqliteDb.getStats();
 
     if (activeUser) {
+      sqliteDb.revokeSession(verified.sessionId);
       const refreshedToken = signSessionToken(activeUser.id);
       setSessionCookie(res, req, refreshedToken);
       const { passwordHash: _omitPasswordHash, ...safeUser } = activeUser;
@@ -666,17 +899,35 @@ async function startServer() {
       return;
     }
 
+
     const users = getDbUsers();
+    const lockedUser = users.find((u) => (u.username || u.id).trim().toLowerCase() === normalizedInput);
+    if (lockedUser) {
+      const lockStatus = isAccountLocked(lockedUser);
+      if (lockStatus.locked) {
+        const remainingMinutes = Math.ceil((new Date(lockStatus.lockedUntil!).getTime() - Date.now()) / 60000);
+        res.status(423).json({
+          ok: false,
+          error: `الحساب مقفل مؤقتاً بسبب محاولات دخول فاشلة متكررة. يرجى المحاولة بعد ${remainingMinutes} دقيقة.`,
+          reasonCode: 'account_locked',
+          lockedUntil: lockStatus.lockedUntil,
+        });
+        return;
+      }
+    }
+
     const matched = users.find((u) => (u.username || u.id).trim().toLowerCase() === normalizedInput);
 
     if (!matched) {
       recordFailedLogin(attemptKey);
+      recordFailedLoginToDb(normalizedInput);
       res.status(401).json({ ok: false, error: 'اسم المستخدم أو كلمة المرور غير صحيحة.', reasonCode: 'not_found' });
       return;
     }
 
     if (matched.isActive === false) {
       recordFailedLogin(attemptKey);
+      recordFailedLoginToDb(normalizedInput);
       res.status(403).json({
         ok: false,
         error: 'هذا الحساب موقوف حالياً. يرجى مراجعة مدير النظام لتفعيله.',
@@ -688,6 +939,7 @@ async function startServer() {
     const nowIso = new Date().toISOString();
     if (!matched.passwordHash) {
       recordFailedLogin(attemptKey);
+      recordFailedLoginToDb(normalizedInput);
       res.status(401).json({
         ok: false,
         error: 'لم يتم تعيين كلمة مرور لهذا الحساب بعد. يرجى تعيينها من شاشة إدارة المستخدمين.',
@@ -697,6 +949,7 @@ async function startServer() {
     }
     if (!verifyErpPasswordHash(rawPassword, matched.passwordHash)) {
       recordFailedLogin(attemptKey);
+      recordFailedLoginToDb(normalizedInput);
       res.status(401).json({
         ok: false,
         error: 'اسم المستخدم أو كلمة المرور غير صحيحة.',
@@ -709,6 +962,7 @@ async function startServer() {
       ? hashErpPassword(rawPassword)
       : undefined;
     loginAttempts.delete(attemptKey);
+    resetFailedLoginAttempts(matched.id);
     const persistedUser: User = {
       ...matched,
       ...(upgradedPasswordHash ? { passwordHash: upgradedPasswordHash } : {}),
@@ -748,6 +1002,8 @@ async function startServer() {
       res.status(404).json({ ok: false, error: 'المستخدم المستهدف غير موجود أو موقوف.' });
       return;
     }
+    const currentSession = verifySessionToken(extractRequestToken(req));
+    if (currentSession) sqliteDb.revokeSession(currentSession.sessionId);
     const token = signSessionToken(target.id);
     setSessionCookie(res, req, token);
     sqliteDb.setItem('erp_current_user_id', target.id);
@@ -760,6 +1016,8 @@ async function startServer() {
       res.status(403).json({ ok: false });
       return;
     }
+    const session = verifySessionToken(extractRequestToken(req));
+    if (session) sqliteDb.revokeSession(session.sessionId);
     clearSessionCookie(res, req);
     res.json({ ok: true });
   });
@@ -776,16 +1034,27 @@ async function startServer() {
         .filter(([key]) => canCallerReadStore(ctx.caller, ctx.roles, key))
         .map(([key, value]) => [key, redactStoreValue(ctx.caller, ctx.roles, key, value)])
     );
+    const revisionByKey = Object.fromEntries(
+      Object.entries(loaded.revisionByKey).filter(([key]) => Object.prototype.hasOwnProperty.call(stores, key))
+    );
     const { passwordHash: _omitPasswordHash, ...safeUser } = ctx.caller;
     const activeRole = ctx.roles.find((role) => role.id === ctx.caller.roleId) || null;
-    res.json({ ...loaded, stores, sessionContext: { user: safeUser, role: activeRole } });
+    res.json({ ...loaded, stores, revisionByKey, sessionContext: { user: safeUser, role: activeRole } });
   });
 
   app.post('/api/storage/set', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
     try {
-      const { key, value } = (req.body || {}) as { key?: string; value?: unknown };
+      const { key, value, expectedRevision } = (req.body || {}) as {
+        key?: string;
+        value?: unknown;
+        expectedRevision?: number;
+      };
       if (!key || typeof key !== 'string') {
         res.status(400).json({ ok: false, error: 'مفتاح التخزين مطلوب.' });
+        return;
+      }
+      if (!Number.isSafeInteger(expectedRevision) || (expectedRevision as number) < 0) {
+        res.status(428).json({ ok: false, error: 'إصدار البيانات مطلوب لحماية التعديلات المتزامنة.' });
         return;
       }
       const ctx = getActiveCallerWithRoles(req);
@@ -795,19 +1064,32 @@ async function startServer() {
       }
       const safeValue = key === 'erp_audit_logs'
         ? mergeAuditLogAppend(ctx.caller, ctx.roles, value)
-        : preservePasswordHashes(key, value);
-      res.json(sqliteDb.setItem(key, safeValue));
+        : preservePasswordHashes(key, mergeScopedStoreValue(ctx.caller, ctx.roles, key, value));
+      const result = sqliteDb.setBatch(
+        { [key]: safeValue },
+        { [key]: expectedRevision as number }
+      );
+      res.json(result);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'تعذر حفظ البيانات في قاعدة البيانات.';
-      res.status(400).json({ ok: false, error: msg });
+      const error = err as { code?: string; message?: string };
+      const status = error.code === 'STORE_REVISION_CONFLICT' ? 409
+        : error.code === 'MISSING_STORE_REVISION' ? 428 : 400;
+      res.status(status).json({ ok: false, error: error.message || 'تعذر حفظ البيانات في قاعدة البيانات.' });
     }
   });
 
   app.post('/api/storage/batch', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
     try {
-      const { entries } = (req.body || {}) as { entries?: Record<string, unknown> };
+      const { entries, expectedRevisions } = (req.body || {}) as {
+        entries?: Record<string, unknown>;
+        expectedRevisions?: Record<string, number>;
+      };
       if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
         res.status(400).json({ ok: false, error: 'بيانات الدفعة غير صالحة.' });
+        return;
+      }
+      if (!expectedRevisions || typeof expectedRevisions !== 'object' || Array.isArray(expectedRevisions)) {
+        res.status(428).json({ ok: false, error: 'إصدارات البيانات مطلوبة لحماية التعديلات المتزامنة.' });
         return;
       }
       const ctx = getActiveCallerWithRoles(req);
@@ -826,20 +1108,29 @@ async function startServer() {
         safeEntries.erp_audit_logs = mergeAuditLogAppend(ctx.caller, ctx.roles, safeEntries.erp_audit_logs);
       }
       for (const key of Object.keys(safeEntries)) {
-        safeEntries[key] = preservePasswordHashes(key, safeEntries[key]);
+        safeEntries[key] = preservePasswordHashes(
+          key,
+          mergeScopedStoreValue(ctx.caller, ctx.roles, key, safeEntries[key])
+        );
       }
-      res.json(sqliteDb.setBatch(safeEntries));
+      res.json(sqliteDb.setBatch(safeEntries, expectedRevisions));
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'تعذر حفظ الدفعة في قاعدة البيانات.';
-      res.status(400).json({ ok: false, error: msg });
+      const error = err as { code?: string; message?: string };
+      const status = error.code === 'STORE_REVISION_CONFLICT' ? 409
+        : error.code === 'MISSING_STORE_REVISION' ? 428 : 400;
+      res.status(status).json({ ok: false, error: error.message || 'تعذر حفظ الدفعة في قاعدة البيانات.' });
     }
   });
 
   app.post('/api/storage/remove', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
     try {
-      const { key } = (req.body || {}) as { key?: string };
+      const { key, expectedRevision } = (req.body || {}) as { key?: string; expectedRevision?: number };
       if (!key || typeof key !== 'string') {
         res.status(400).json({ ok: false, error: 'مفتاح التخزين مطلوب.' });
+        return;
+      }
+      if (!Number.isSafeInteger(expectedRevision) || (expectedRevision as number) < 0) {
+        res.status(428).json({ ok: false, error: 'إصدار البيانات مطلوب لحماية التعديلات المتزامنة.' });
         return;
       }
       const ctx = getActiveCallerWithRoles(req);
@@ -847,10 +1138,20 @@ async function startServer() {
         res.status(403).json({ ok: false, error: 'ليست لديك الصلاحية لحذف هذا القسم من قاعدة البيانات.' });
         return;
       }
-      res.json(sqliteDb.removeItem(key));
+      if (
+        Array.isArray(ctx.caller.allowedWarehouseIds) &&
+        ctx.caller.allowedWarehouseIds.length > 0 &&
+        ['erp_warehouses', 'erp_items', 'erp_transactions', 'erp_purchase_invoices', 'erp_sales_invoices'].includes(key)
+      ) {
+        res.status(403).json({ ok: false, error: 'لا يمكن حذف قسم كامل عند تقييد الحساب بمستودعات محددة.' });
+        return;
+      }
+      res.json(sqliteDb.removeItem(key, expectedRevision));
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'تعذر حذف المفتاح.';
-      res.status(400).json({ ok: false, error: msg });
+      const error = err as { code?: string; message?: string };
+      const status = error.code === 'STORE_REVISION_CONFLICT' ? 409
+        : error.code === 'MISSING_STORE_REVISION' ? 428 : 400;
+      res.status(status).json({ ok: false, error: error.message || 'تعذر حذف المفتاح.' });
     }
   });
 
@@ -876,7 +1177,15 @@ async function startServer() {
   });
 
   app.get('/api/storage/export-db', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
-    if (!requireAnyPermission(req, res, ['manage_backup'])) return;
+    const ctx = getActiveCallerWithRoles(req);
+    if (
+      !ctx ||
+      !userCanExportBackup(ctx.caller, ctx.roles) ||
+      !userCanExportSecurityData(ctx.caller, ctx.roles)
+    ) {
+      res.status(403).json({ ok: false, error: 'صلاحية تصدير النسخ الاحتياطية وبيانات الأمان مطلوبة.' });
+      return;
+    }
     try {
       const exportDir = path.resolve(path.dirname(sqliteDb.dbPath), 'exports');
       const exportName = `erp_backup_${Date.now()}.sqlite`;

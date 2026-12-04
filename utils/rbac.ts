@@ -231,7 +231,7 @@ export const PAGE_ACCESS_RULES: Record<ErpPageId, PageAccessRule> = {
     reports: { mode: 'all', permissions: ['view_reports'], label: 'التقارير' },
     users: { mode: 'all', permissions: ['manage_users'], label: 'المستخدمون' },
     barcode: { mode: 'all', permissions: ['manage_barcode'], label: 'الباركود' },
-    backup: { mode: 'all', permissions: ['manage_backup'], label: 'النسخ الاحتياطي' },
+    backup: { mode: 'any', permissions: ['manage_backup', 'export_backup', 'restore_backup'], label: 'النسخ الاحتياطي' },
     settings: { mode: 'all', permissions: ['manage_settings'], label: 'الإعدادات' },
 };
 

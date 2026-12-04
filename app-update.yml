@@ -6,3 +6,7 @@ provider: github
 owner: Khaled-1010
 repo: khaled11370
 allowPrerelease: false
+# publisherName: "اسم الناشر المطابق لشهادة Authenticode (مثال: Shirkat Al-Erp LLC)"
+# غير القيمة أعلاه وأزل علامة التعليق عند الحصول على شهادة توقيع الكود، ثم فعّل
+# win.verifyUpdateCodeSignature في package.json.
+

@@ -31,6 +31,7 @@ import {
     mergeWithDefaultRoles,
     normalizeUsers,
     saveRoles,
+    userCanRestoreBackup,
     userHasPermissions,
     userHasAnyPermission,
     USERS_STORAGE_KEY,
@@ -180,7 +181,8 @@ const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ boots
 
     const canPersistStore = (permissions: Parameters<typeof userHasAnyPermission>[1]): boolean => {
         if (bootstrapInfo.mode === 'browser-local') return true;
-        return userHasAnyPermission(currentUser, [...permissions, 'manage_backup'], roles);
+        return userHasAnyPermission(currentUser, [...permissions, 'manage_backup'], roles) ||
+            userCanRestoreBackup(currentUser, roles);
     };
 
     // Persist through unified storageBridge (Electron IPC / Node SQLite / browser fallback)
@@ -231,7 +233,19 @@ const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ boots
     }, []);
 
     const [emailAlertBanner, setEmailAlertBanner] = useState<{ text: string; mailtoUrl?: string } | null>(null);
+    const [storageProblem, setStorageProblem] = useState<{ type: string; message: string } | null>(null);
     const isSendingEmailRef = useRef(false);
+
+    useEffect(() => {
+        const handleStorageProblem = (event: Event) => {
+            const detail = (event as CustomEvent<{ type?: string; message?: string }>).detail;
+            if (detail?.message) {
+                setStorageProblem({ type: detail.type || 'error', message: detail.message });
+            }
+        };
+        window.addEventListener('erp:storage-problem', handleStorageProblem);
+        return () => window.removeEventListener('erp:storage-problem', handleStorageProblem);
+    }, []);
 
     useEffect(() => {
         if (!emailAlertBanner) return;
@@ -904,6 +918,36 @@ const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ boots
                     roles={roles}
                 />
                 <main className="flex-1 overflow-x-hidden overflow-y-auto bg-gray-900 p-8">
+                    {storageProblem && (
+                        <div
+                            role="alert"
+                            className={`mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${
+                                storageProblem.type === 'conflict'
+                                    ? 'border-amber-500/50 bg-amber-950/50 text-amber-100'
+                                    : 'border-red-500/50 bg-red-950/50 text-red-100'
+                            }`}
+                        >
+                            <span>{storageProblem.message}</span>
+                            <div className="flex items-center gap-2">
+                                {storageProblem.type === 'conflict' && (
+                                    <button
+                                        type="button"
+                                        onClick={() => window.location.reload()}
+                                        className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500"
+                                    >
+                                        إعادة تحميل البيانات
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={() => setStorageProblem(null)}
+                                    className="rounded-lg px-2 py-1 text-xs opacity-80 hover:opacity-100"
+                                >
+                                    إغلاق
+                                </button>
+                            </div>
+                        </div>
+                    )}
                     {emailAlertBanner && (
                         <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/40 bg-emerald-950/50 px-4 py-3 text-sm text-emerald-200">
                             <div className="flex items-center gap-2.5">

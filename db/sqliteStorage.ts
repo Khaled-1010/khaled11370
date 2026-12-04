@@ -31,6 +31,7 @@ export interface SqliteLoadAllResult {
     sizeBytes: number;
     stores: Record<string, unknown>;
     updatedAtByKey: Record<string, string>;
+    revisionByKey: Record<string, number>;
 }
 
 export interface EncryptedSecretStatus {
@@ -44,10 +45,25 @@ export interface SqliteStorageEngine {
     dbPath: string;
     isAllowedStoreKey: (key: string) => boolean;
     loadAll: () => SqliteLoadAllResult;
-    getItem: (key: string) => { ok: boolean; found: boolean; value: unknown; updatedAt?: string };
-    setItem: (key: string, value: unknown) => { ok: boolean; key: string; updatedAt: string; recordCount: number };
-    setBatch: (entries: Record<string, unknown>) => { ok: boolean; count: number; updatedAt: string };
-    removeItem: (key: string) => { ok: boolean; key: string };
+    getItem: (key: string) => {
+        ok: boolean;
+        found: boolean;
+        value: unknown;
+        updatedAt?: string;
+        revision?: number;
+    };
+    setItem: (key: string, value: unknown) => {
+        ok: boolean;
+        key: string;
+        updatedAt: string;
+        recordCount: number;
+        revision: number;
+    };
+    setBatch: (
+        entries: Record<string, unknown>,
+        expectedRevisions?: Record<string, number>
+    ) => { ok: boolean; count: number; updatedAt: string; revisions: Record<string, number> };
+    removeItem: (key: string, expectedRevision?: number) => { ok: boolean; key: string };
     migrateFromLegacy: (entries: Record<string, unknown>) => { ok: boolean; importedCount: number; migratedAt?: string };
     verifyIntegrity: () => { ok: boolean; status: string };
     getStats: () => SqliteDbStats;
@@ -64,6 +80,9 @@ export interface SqliteStorageEngine {
     getEncryptedSecret: (name: 'gemini_api_key', customDecrypt?: (cipher: string) => string | null) => string | null;
     getEncryptedSecretStatus: (name: 'gemini_api_key') => EncryptedSecretStatus;
     deleteEncryptedSecret: (name: 'gemini_api_key') => { ok: boolean };
+    createSession: (sessionId: string, userId: string, expiresAt: number) => void;
+    isSessionActive: (sessionId: string, userId: string, expiresAt: number) => boolean;
+    revokeSession: (sessionId: string) => boolean;
     checkpointAndClose: () => void;
 }
 

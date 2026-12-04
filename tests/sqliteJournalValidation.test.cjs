@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const Database = require('better-sqlite3');
 const { initSqliteDatabase } = require('../db/sqliteEngine.cjs');
 
 function withTemporaryDatabase(run) {
@@ -32,6 +33,42 @@ const balancedEntry = {
         { accountId: 'sales', debit: 0, credit: 12.5 },
     ],
 };
+
+test('SQLite migrates existing stores and rejects stale revisions', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'erp-revision-migration-'));
+    const dbPath = path.join(directory, 'legacy.sqlite');
+    const legacy = new Database(dbPath);
+    legacy.exec(`
+        CREATE TABLE erp_store (
+            store_key TEXT PRIMARY KEY,
+            payload TEXT NOT NULL,
+            record_count INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+    `);
+    legacy.prepare(
+        'INSERT INTO erp_store (store_key, payload, record_count, updated_at) VALUES (?, ?, ?, ?)'
+    ).run('erp_items', JSON.stringify([{ id: 'item-1', stock: {} }]), 1, new Date().toISOString());
+    legacy.close();
+
+    const engine = initSqliteDatabase(dbPath);
+    try {
+        const loaded = engine.loadAll();
+        assert.equal(loaded.revisionByKey.erp_items, 1);
+        const saved = engine.setBatch(
+            { erp_items: [{ id: 'item-1', stock: {}, name: 'Updated' }] },
+            { erp_items: 1 }
+        );
+        assert.equal(saved.revisions.erp_items, 2);
+        assert.throws(
+            () => engine.setBatch({ erp_items: [] }, { erp_items: 1 }),
+            { code: 'STORE_REVISION_CONFLICT' }
+        );
+    } finally {
+        engine.checkpointAndClose();
+        fs.rmSync(directory, { recursive: true, force: true });
+    }
+});
 
 test('SQLite rejects unbalanced journal writes and keeps the previous value', () => {
     withTemporaryDatabase((engine) => {

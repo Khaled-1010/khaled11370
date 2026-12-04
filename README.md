@@ -52,10 +52,10 @@ docker compose exec app node scripts/docker-setup-admin.mjs
 
 ### إصدار نسخة جديدة
 
-1. حدّث `version` في `package.json` (مثلًا من `1.0.15` إلى `1.0.16`) مع تضمين التغييرات في commit.
+1. حدّث `version` في `package.json` (مثلًا من `1.0.16` إلى `1.0.17`) مع تضمين التغييرات في commit.
 2. أنشئ الوسم المطابق وادفعه مع الفرع:
    ```powershell
-   git tag v1.0.16
+   git tag v1.0.17
    git push origin main --tags
    ```
 3. يتحقق الـ workflow من تطابق الوسم مع `version`، ثم يشغّل الاختبارات وفحص TypeScript، وينشئ **مسودة إصدار واحدة**، ويبني مثبت NSIS دون نشر تلقائي، ثم يرفع المثبت و`.blockmap` و`latest.yml` و`SHA256SUMS.txt` إلى المسودة نفسها، ويتحقق من وجودها جميعًا قبل نشر الإصدار. هذا الترتيب ضروري لأن GitHub قد يفعّل الإصدارات غير القابلة للتعديل، ولأن نشر electron-builder التلقائي قد ينشئ مسودتين منفصلتين ويفقد `.blockmap`.

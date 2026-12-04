@@ -88,6 +88,10 @@ export interface User {
     notes?: string;
     createdAt?: string;
     lastLoginAt?: string;
+    /** عدد محاولات الدخول الفاشلة المتتالية (يُعاد إلى 0 عند النجاح) */
+    failedLoginAttempts?: number;
+    /** وقت انتهاء قفل الحساب بالمللي ثانية (ISO timestamp)، null إذا لم يكن مقفلاً */
+    lockedUntil?: string | null;
 }
 
 

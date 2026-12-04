@@ -37,3 +37,13 @@ data/
 erp_backup_*.json
 erp_backup_*.sqlite
 
+# SSL certificates and keys (never commit private keys!)
+certbot/
+*.crt
+*.key
+*.pem
+
+# Production environment file (contains secrets)
+.env.production
+.env.production.local
+

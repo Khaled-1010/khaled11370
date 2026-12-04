@@ -272,6 +272,7 @@ test('AI settings API endpoints enforce RBAC, encryption, disabled-analysis guar
                         passwordHash: await hashPassword(restrictedPassword),
                     },
                 ],
+                expectedRevision: adminLoad.payload.revisionByKey.erp_users ?? 0,
             },
         });
         const salesLogin = await requestJson(baseUrl, '/api/auth/login', {
@@ -365,7 +366,8 @@ test('AI settings API endpoints enforce RBAC, encryption, disabled-analysis guar
         assert.equal(JSON.stringify(saved.payload).includes(secretKey), false);
 
         // Disable AI analysis in erp_settings -> /api/gemini/generate returns 403
-        await requestJson(baseUrl, '/api/storage/set', {
+        const latestAdminLoad = await requestJson(baseUrl, '/api/storage/load', { token: adminToken });
+        const settingsUpdate = await requestJson(baseUrl, '/api/storage/set', {
             method: 'POST',
             token: adminToken,
             body: {
@@ -375,8 +377,10 @@ test('AI settings API endpoints enforce RBAC, encryption, disabled-analysis guar
                     aiAnalysisEnabled: false,
                     aiModel: 'gemini-4-hydrogen',
                 },
+                expectedRevision: latestAdminLoad.payload.revisionByKey.erp_settings ?? 0,
             },
         });
+        assert.equal(settingsUpdate.response.status, 200);
         const configDisabled = await requestJson(baseUrl, '/api/settings/ai-config', { token: adminToken });
         assert.equal(configDisabled.payload.analysisEnabled, false);
 

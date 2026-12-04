@@ -1,0 +1,81 @@
+# ============================================================================
+# Docker Compose للبيئة الإنتاجية - نظام إدارة المخازن والمحاسبة
+# يُشغل خادم Express + Nginx (Reverse Proxy) مع HTTPS
+# ============================================================================
+
+services:
+  # --- تطبيق ERP (خادم Express + SQLite) ---
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: erp-app
+    restart: unless-stopped
+    env_file:
+      - .env.production
+    environment:
+      - NODE_ENV=production
+      - SESSION_SECRET=${SESSION_SECRET:?Set SESSION_SECRET in .env.production}
+      - ERP_DB_PATH=/data/erp_database.sqlite
+      - HOST=0.0.0.0
+      - PORT=3000
+    volumes:
+      - erp_data:/data
+      - erp_exports:/data/exports
+    networks:
+      - erp_network
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/api/storage/bootstrap', (r) => { process.exit(r.statusCode === 200 || r.statusCode === 401 ? 0 : 1) })"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # --- Nginx كتطبيق عكسي مع HTTPS ---
+  nginx:
+    image: nginx:alpine
+    container_name: erp-nginx
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/erp-nginx.conf:/etc/nginx/templates/default.conf.template:ro
+      - ./certbot/conf:/etc/letsencrypt:ro
+      - ./certbot/www:/var/www/certbot:ro
+    environment:
+      ERP_DOMAIN: ${ERP_DOMAIN:?Set ERP_DOMAIN in .env.production}
+      NGINX_ENVSUBST_FILTER: ^ERP_DOMAIN$
+    networks:
+      - erp_network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # --- Certbot لإصدار شهادات SSL مجانية (Let's Encrypt) ---
+  certbot:
+    image: certbot/certbot:latest
+    container_name: erp-certbot
+    profiles: ["maintenance"]
+    volumes:
+      - ./certbot/conf:/etc/letsencrypt
+      - ./certbot/www:/var/www/certbot
+    networks:
+      - erp_network
+
+# المجلدات المشتركة
+volumes:
+  erp_data:
+    driver: local
+  erp_exports:
+    driver: local
+
+# الشبكة الداخلية
+networks:
+  erp_network:
+    driver: bridge

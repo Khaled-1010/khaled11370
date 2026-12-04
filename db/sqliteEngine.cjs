@@ -75,29 +75,42 @@ function initSqliteDatabase(dbFilePath) {
             store_key TEXT PRIMARY KEY,
             payload TEXT NOT NULL,
             record_count INTEGER NOT NULL DEFAULT 0,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1
         );
         CREATE TABLE IF NOT EXISTS erp_meta (
             meta_key TEXT PRIMARY KEY,
             meta_value TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS erp_sessions (
+            session_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS idx_erp_store_updated ON erp_store(updated_at);
+        CREATE INDEX IF NOT EXISTS idx_erp_sessions_expires ON erp_sessions(expires_at);
     `);
 
+    const storeColumns = db.pragma('table_info(erp_store)');
+    if (!storeColumns.some((column) => column.name === 'revision')) {
+        db.exec('ALTER TABLE erp_store ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
+    }
+
     const stmtSelectOne = db.prepare(
-        'SELECT store_key, payload, record_count, updated_at FROM erp_store WHERE store_key = ?'
+        'SELECT store_key, payload, record_count, updated_at, revision FROM erp_store WHERE store_key = ?'
     );
     const stmtSelectAll = db.prepare(
-        'SELECT store_key, payload, record_count, updated_at FROM erp_store'
+        'SELECT store_key, payload, record_count, updated_at, revision FROM erp_store'
     );
     const stmtUpsert = db.prepare(`
-        INSERT INTO erp_store (store_key, payload, record_count, updated_at)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO erp_store (store_key, payload, record_count, updated_at, revision)
+        VALUES (?, ?, ?, ?, 1)
         ON CONFLICT(store_key) DO UPDATE SET
             payload = excluded.payload,
             record_count = excluded.record_count,
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            revision = erp_store.revision + 1
     `);
     const stmtDelete = db.prepare('DELETE FROM erp_store WHERE store_key = ?');
     const stmtClearAll = db.prepare('DELETE FROM erp_store');
@@ -111,6 +124,14 @@ function initSqliteDatabase(dbFilePath) {
             updated_at = excluded.updated_at
     `);
     const stmtDeleteMeta = db.prepare('DELETE FROM erp_meta WHERE meta_key = ?');
+    const stmtCreateSession = db.prepare(
+        'INSERT INTO erp_sessions (session_id, user_id, expires_at) VALUES (?, ?, ?)'
+    );
+    const stmtFindSession = db.prepare(
+        'SELECT user_id, expires_at FROM erp_sessions WHERE session_id = ?'
+    );
+    const stmtRevokeSession = db.prepare('DELETE FROM erp_sessions WHERE session_id = ?');
+    const stmtDeleteExpiredSessions = db.prepare('DELETE FROM erp_sessions WHERE expires_at <= ?');
 
     function resolveMasterKey() {
         const rawEnv = typeof process.env.SETTINGS_ENCRYPTION_KEY === 'string'
@@ -292,11 +313,13 @@ function initSqliteDatabase(dbFilePath) {
         const rows = stmtSelectAll.all();
         const stores = {};
         const updatedAtByKey = {};
+        const revisionByKey = {};
         for (const row of rows) {
             if (!isAllowedStoreKey(row.store_key)) continue;
             try {
                 stores[row.store_key] = JSON.parse(row.payload);
                 updatedAtByKey[row.store_key] = row.updated_at;
+                revisionByKey[row.store_key] = row.revision;
             } catch {
                 // Skip malformed entry cleanly
             }
@@ -308,6 +331,7 @@ function initSqliteDatabase(dbFilePath) {
             sizeBytes: safeFileSize(resolvedDbPath),
             stores,
             updatedAtByKey,
+            revisionByKey,
         };
     }
 
@@ -324,6 +348,7 @@ function initSqliteDatabase(dbFilePath) {
             found: true,
             value: JSON.parse(row.payload),
             updatedAt: row.updated_at,
+            revision: row.revision,
         };
     }
 
@@ -354,12 +379,41 @@ function initSqliteDatabase(dbFilePath) {
         const payload = serializeValue(value);
         const count = computeRecordCount(value);
         stmtUpsert.run(key, payload, count, nowIso);
-        return { ok: true, key, updatedAt: nowIso, recordCount: count };
+        const row = stmtSelectOne.get(key);
+        return { ok: true, key, updatedAt: nowIso, recordCount: count, revision: row.revision };
     }
 
-    const runBatchTx = db.transaction((entries) => {
+    const runBatchTx = db.transaction((entries, expectedRevisions) => {
+        if (expectedRevisions !== undefined) {
+            for (const key of Object.keys(entries)) {
+                if (!Object.prototype.hasOwnProperty.call(expectedRevisions, key)) {
+                    throw Object.assign(new Error(`MISSING_STORE_REVISION:${key}`), {
+                        code: 'MISSING_STORE_REVISION',
+                        key,
+                    });
+                }
+                const expected = expectedRevisions[key];
+                if (!Number.isSafeInteger(expected) || expected < 0) {
+                    throw Object.assign(new Error(`INVALID_STORE_REVISION:${key}`), {
+                        code: 'INVALID_STORE_REVISION',
+                        key,
+                    });
+                }
+                const current = stmtSelectOne.get(key);
+                const actual = current ? current.revision : 0;
+                if (expected !== actual) {
+                    throw Object.assign(new Error(`STORE_REVISION_CONFLICT:${key}`), {
+                        code: 'STORE_REVISION_CONFLICT',
+                        key,
+                        expected,
+                        actual,
+                    });
+                }
+            }
+        }
         const nowIso = new Date().toISOString();
         let count = 0;
+        const revisions = {};
         for (const [key, value] of Object.entries(entries)) {
             if (!isAllowedStoreKey(key)) {
                 throw new Error(`INVALID_STORAGE_KEY: ${String(key)}`);
@@ -368,12 +422,13 @@ function initSqliteDatabase(dbFilePath) {
             const payload = serializeValue(value);
             const recordCount = computeRecordCount(value);
             stmtUpsert.run(key, payload, recordCount, nowIso);
+            revisions[key] = stmtSelectOne.get(key).revision;
             count += 1;
         }
-        return { count, updatedAt: nowIso };
+        return { count, updatedAt: nowIso, revisions };
     });
 
-    function setBatch(entries) {
+    function setBatch(entries, expectedRevisions) {
         if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
             throw new Error('INVALID_BATCH_PAYLOAD');
         }
@@ -383,15 +438,36 @@ function initSqliteDatabase(dbFilePath) {
         ) {
             assertJournalIntegrity(entries);
         }
-        const result = runBatchTx(entries);
+        const result = runBatchTx(entries, expectedRevisions);
         return { ok: true, ...result };
     }
 
-    function removeItem(key) {
+    function removeItem(key, expectedRevision) {
         if (!isAllowedStoreKey(key)) {
             throw new Error(`INVALID_STORAGE_KEY: ${String(key)}`);
         }
-        stmtDelete.run(key);
+        const removeTransaction = db.transaction(() => {
+            if (expectedRevision !== undefined) {
+                if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+                    throw Object.assign(new Error(`INVALID_STORE_REVISION:${key}`), {
+                        code: 'INVALID_STORE_REVISION',
+                        key,
+                    });
+                }
+                const current = stmtSelectOne.get(key);
+                const actual = current ? current.revision : 0;
+                if (expectedRevision !== actual) {
+                    throw Object.assign(new Error(`STORE_REVISION_CONFLICT:${key}`), {
+                        code: 'STORE_REVISION_CONFLICT',
+                        key,
+                        expected: expectedRevision,
+                        actual,
+                    });
+                }
+            }
+            stmtDelete.run(key);
+        });
+        removeTransaction();
         return { ok: true, key };
     }
 
@@ -575,6 +651,21 @@ function initSqliteDatabase(dbFilePath) {
         db.close();
     }
 
+    function createSession(sessionId, userId, expiresAt) {
+        const now = Date.now();
+        stmtDeleteExpiredSessions.run(now);
+        stmtCreateSession.run(sessionId, userId, expiresAt);
+    }
+
+    function isSessionActive(sessionId, userId, expiresAt) {
+        const row = stmtFindSession.get(sessionId);
+        return Boolean(row && row.user_id === userId && row.expires_at === expiresAt && row.expires_at > Date.now());
+    }
+
+    function revokeSession(sessionId) {
+        return stmtRevokeSession.run(sessionId).changes > 0;
+    }
+
     return {
         dbPath: resolvedDbPath,
         isAllowedStoreKey,
@@ -592,6 +683,9 @@ function initSqliteDatabase(dbFilePath) {
         getEncryptedSecret,
         getEncryptedSecretStatus,
         deleteEncryptedSecret,
+        createSession,
+        isSessionActive,
+        revokeSession,
         checkpointAndClose,
     };
 }

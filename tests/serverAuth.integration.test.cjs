@@ -138,13 +138,24 @@ test('server setup, login, storage authorization, and item-cost redaction work e
 
         const { hashPassword } = await import('../utils/rbac.ts');
         const salesPassword = 'Sales-Password-2026';
+        const exporterPassword = 'Backup-Exporter-2026';
         const salesUser = {
             id: 'sales-1',
             name: 'Sales User',
             username: 'sales',
             roleId: 'sales',
+            allowedWarehouseIds: ['wh-1'],
             isActive: true,
             passwordHash: await hashPassword(salesPassword),
+        };
+        const exporterUser = {
+            id: 'exporter-1',
+            name: 'Backup Exporter',
+            username: 'backup_exporter',
+            roleId: 'sales',
+            extraPermissions: ['export_backup'],
+            isActive: true,
+            passwordHash: await hashPassword(exporterPassword),
         };
         const adminLoad = await requestJson(baseUrl, '/api/storage/load', { token: adminToken });
         assert.equal(adminLoad.response.status, 200);
@@ -155,25 +166,58 @@ test('server setup, login, storage authorization, and item-cost redaction work e
             token: adminToken,
             body: {
                 entries: {
-                    erp_users: [...adminLoad.payload.stores.erp_users, salesUser],
-                    erp_warehouses: [{ id: 'wh-1', name: 'Main', isActive: true }],
+                    erp_users: [...adminLoad.payload.stores.erp_users, salesUser, exporterUser],
+                    erp_warehouses: [
+                        { id: 'wh-1', name: 'Main', isActive: true },
+                        { id: 'wh-2', name: 'Restricted', isActive: true },
+                    ],
                     erp_items: [{
                         id: 'item-1',
                         name: 'Item',
                         sku: 'ITEM-1',
                         category: 'General',
-                        stock: { 'wh-1': 3 },
+                        stock: { 'wh-1': 3, 'wh-2': 9 },
                         purchasePrice: 40,
                         salePrice: 60,
                         reorderPoint: 1,
                     }],
                     erp_customers: [{ id: 'customer-1', name: 'Customer' }],
-                    erp_sales_invoices: [{ id: 'SINV-0001', customerId: 'customer-1', total: 60, items: [] }],
+                    erp_sales_invoices: [
+                        { id: 'SINV-0001', warehouseId: 'wh-1', customerId: 'customer-1', total: 60, items: [] },
+                        { id: 'SINV-0002', warehouseId: 'wh-2', customerId: 'customer-1', total: 90, items: [] },
+                    ],
                     erp_suppliers: [{ id: 'supplier-1', name: 'Supplier' }],
                     erp_purchase_invoices: [{ id: 'PINV-0001', supplierId: 'supplier-1', total: 40, items: [] }],
                     erp_accounts: [{ id: 'cash', name: 'Cash' }],
                     erp_journal_entries: [],
+                    erp_backup_snapshots: [{
+                        id: 'snapshot-security-test',
+                        label: 'Security payload',
+                        totalRecords: 3,
+                        payload: {
+                            items: [],
+                            users: [{ id: 'secret-user' }],
+                            roles: [{ id: 'secret-role' }],
+                            auditLogs: [{ id: 'secret-audit' }],
+                            checksum: 'secret-checksum',
+                            manifest: { counts: { users: 1, roles: 1, auditLogs: 1 } },
+                        },
+                    }],
                 },
+                expectedRevisions: Object.fromEntries(
+                    Object.keys({
+                        erp_users: true,
+                        erp_warehouses: true,
+                        erp_items: true,
+                        erp_customers: true,
+                        erp_sales_invoices: true,
+                        erp_suppliers: true,
+                        erp_purchase_invoices: true,
+                        erp_accounts: true,
+                        erp_journal_entries: true,
+                        erp_backup_snapshots: true,
+                    }).map((key) => [key, adminLoad.payload.revisionByKey[key] ?? 0])
+                ),
             },
         });
         assert.equal(seeded.response.status, 200);
@@ -193,17 +237,83 @@ test('server setup, login, storage authorization, and item-cost redaction work e
 
         const salesLoad = await requestJson(baseUrl, '/api/storage/load', { token: salesToken });
         assert.equal(salesLoad.response.status, 200);
-        assert.ok(salesLoad.payload.stores.erp_sales_invoices);
+        assert.deepEqual(salesLoad.payload.stores.erp_sales_invoices.map((invoice) => invoice.id), ['SINV-0001']);
         assert.equal('erp_purchase_invoices' in salesLoad.payload.stores, false);
         assert.equal('erp_accounts' in salesLoad.payload.stores, false);
+        assert.equal('erp_accounts' in salesLoad.payload.revisionByKey, false);
         assert.equal('purchasePrice' in salesLoad.payload.stores.erp_items[0], false);
+        assert.deepEqual(salesLoad.payload.stores.erp_items[0].stock, { 'wh-1': 3 });
+
+        const missingRevision = await requestJson(baseUrl, '/api/storage/set', {
+            method: 'POST',
+            token: adminToken,
+            body: { key: 'erp_customers', value: [] },
+        });
+        assert.equal(missingRevision.response.status, 428);
 
         const forbiddenWrite = await requestJson(baseUrl, '/api/storage/set', {
             method: 'POST',
             token: salesToken,
-            body: { key: 'erp_accounts', value: [{ id: 'stolen', name: 'No' }] },
+            body: {
+                key: 'erp_accounts',
+                value: [{ id: 'stolen', name: 'No' }],
+                expectedRevision: 0,
+            },
         });
         assert.equal(forbiddenWrite.response.status, 403);
+
+        const outOfScopeWrite = await requestJson(baseUrl, '/api/storage/set', {
+            method: 'POST',
+            token: salesToken,
+            body: {
+                key: 'erp_sales_invoices',
+                value: [
+                    ...salesLoad.payload.stores.erp_sales_invoices,
+                    { id: 'SINV-0002', warehouseId: 'wh-2', customerId: 'customer-1', total: 1, items: [] },
+                ],
+                expectedRevision: salesLoad.payload.revisionByKey.erp_sales_invoices,
+            },
+        });
+        assert.equal(outOfScopeWrite.response.status, 200);
+        const adminReload = await requestJson(baseUrl, '/api/storage/load', { token: adminToken });
+        assert.equal(
+            adminReload.payload.stores.erp_sales_invoices.find((invoice) => invoice.id === 'SINV-0002').total,
+            90
+        );
+
+        const staleWrite = await requestJson(baseUrl, '/api/storage/set', {
+            method: 'POST',
+            token: adminToken,
+            body: {
+                key: 'erp_customers',
+                value: [{ id: 'customer-stale', name: 'Stale' }],
+                expectedRevision: adminLoad.payload.revisionByKey.erp_customers ?? 0,
+            },
+        });
+        assert.equal(staleWrite.response.status, 409);
+
+        await requestJson(baseUrl, '/api/auth/logout', { method: 'POST', token: salesToken });
+        const revokedSession = await requestJson(baseUrl, '/api/storage/load', { token: salesToken });
+        assert.equal(revokedSession.response.status, 401);
+
+        const exporterLogin = await requestJson(baseUrl, '/api/auth/login', {
+            method: 'POST',
+            body: { username: 'backup_exporter', password: exporterPassword },
+        });
+        assert.equal(exporterLogin.response.status, 200);
+        const exporterToken = exporterLogin.payload.token;
+        const exporterLoad = await requestJson(baseUrl, '/api/storage/load', { token: exporterToken });
+        const sanitizedSnapshot = exporterLoad.payload.stores.erp_backup_snapshots[0];
+        assert.equal('users' in sanitizedSnapshot.payload, false);
+        assert.equal('roles' in sanitizedSnapshot.payload, false);
+        assert.equal('auditLogs' in sanitizedSnapshot.payload, false);
+        const exporterDatabase = await fetch(`${baseUrl}/api/storage/export-db`, {
+            headers: {
+                Authorization: `Bearer ${exporterToken}`,
+                'X-Requested-With': 'ERP-Storage-Bridge',
+            },
+        });
+        assert.equal(exporterDatabase.status, 403);
     } finally {
         child.kill('SIGTERM');
         await Promise.race([
