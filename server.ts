@@ -1628,7 +1628,26 @@ async function startServer() {
         retention: Number.isSafeInteger(retention) && retention > 0 ? retention : 30,
         remoteDir,
         runOnStart: process.env.ERP_BACKUP_RUN_ON_START !== 'false',
-        logger: (line) => console.log(line),
+        logger: (line) => {
+          console.log(line);
+          try {
+            const parsed = JSON.parse(line) as Record<string, unknown>;
+            auditLog.log(
+              typeof parsed.event === 'string' ? parsed.event : 'backup.scheduler',
+              {
+                fileName: parsed.fileName,
+                sizeBytes: parsed.sizeBytes,
+                sha256: parsed.sha256,
+                remotePath: parsed.remotePath,
+                error: parsed.error,
+                durationMs: parsed.durationMs,
+              },
+              { source: 'backupScheduler' }
+            );
+          } catch {
+            auditLog.log('backup.scheduler', { message: line }, { source: 'backupScheduler' });
+          }
+        },
       });
       console.log(
         `[backup] scheduler enabled: every ${Number.isFinite(intervalHours) && intervalHours > 0 ? intervalHours : 24}h, ` +
