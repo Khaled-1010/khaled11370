@@ -15,7 +15,7 @@ export interface SqliteDbStats {
     sizeBytes: number;
     walSizeBytes: number;
     journalMode: string;
-    integrityOk: boolean;
+    integrityOk: boolean | null;
     integrityStatus: string;
     storeKeysCount: number;
     totalRows: number;
@@ -65,8 +65,9 @@ export interface SqliteStorageEngine {
     ) => { ok: boolean; count: number; updatedAt: string; revisions: Record<string, number> };
     removeItem: (key: string, expectedRevision?: number) => { ok: boolean; key: string };
     migrateFromLegacy: (entries: Record<string, unknown>) => { ok: boolean; importedCount: number; migratedAt?: string };
+    ping: () => boolean;
     verifyIntegrity: () => { ok: boolean; status: string };
-    getStats: () => SqliteDbStats;
+    getStats: (options?: { skipIntegrity?: boolean }) => SqliteDbStats;
     backupToPath: (
         baseDir: string,
         rawFileName?: string

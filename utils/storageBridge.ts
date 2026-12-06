@@ -273,6 +273,22 @@ export async function flushStorageWrites(keepalive = false): Promise<void> {
                 );
                 return;
             }
+            if (res.status === 422) {
+                // A server-side business rule rejected the write (negative stock,
+                // credit limit, invalid invoice...). Retrying cannot succeed, so
+                // stop writing and surface the exact reason until the user reloads.
+                storageWritesBlocked = true;
+                consecutiveStorageFailures = 0;
+                let reason = 'رفض الخادم حفظ البيانات لمخالفتها قواعد العمل.';
+                try {
+                    const payload = await res.json() as { error?: string; code?: string };
+                    if (payload?.error) reason = payload.error;
+                } catch {
+                    // Keep the generic message when the body is not JSON.
+                }
+                notifyStorageProblem('conflict', `${reason} أعد تحميل البيانات لمراجعة الحالة المحفوظة.`);
+                return;
+            }
             if (!res.ok) {
                 requeueBatch();
                 consecutiveStorageFailures += 1;

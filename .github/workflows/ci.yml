@@ -1,0 +1,45 @@
+name: فحص الجودة (CI)
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: سحب الكود
+        uses: actions/checkout@v4
+
+      - name: تثبيت Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: تثبيت الاعتماديات
+        run: npm ci
+
+      - name: فحص TypeScript
+        run: npm run lint
+
+      - name: تشغيل الاختبارات
+        run: npm test
+
+      - name: بناء الواجهة
+        run: npm run build
+
+      - name: فحص ثغرات اعتماديات الإنتاج
+        run: npm audit --omit=dev --audit-level=high

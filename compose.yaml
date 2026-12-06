@@ -12,10 +12,17 @@ services:
       HOST: 0.0.0.0
       PORT: "3000"
       ERP_DB_PATH: /data/erp_database.sqlite
+      ERP_BACKUP_DIR: /data/backups
+      ERP_BACKUP_REMOTE_DIR: /backups/remote
+      ERP_BACKUP_INTERVAL_HOURS: ${ERP_BACKUP_INTERVAL_HOURS:-24}
+      ERP_BACKUP_RETENTION: ${ERP_BACKUP_RETENTION:-30}
+      ERP_AUDIT_LOG_PATH: /data/erp_audit.log
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
     ports:
       - "${ERP_PORT:-3000}:3000"
     volumes:
       - erp_data:/data
+      - ${ERP_BACKUP_REMOTE_PATH:-./backups/remote}:/backups/remote
     read_only: true
     tmpfs:
       - /tmp
@@ -24,12 +31,22 @@ services:
     security_opt:
       - no-new-privileges:true
     stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2g
     healthcheck:
       test:
         - CMD
         - node
         - -e
-        - "fetch('http://127.0.0.1:3000/api/storage/bootstrap').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+        - "fetch('http://127.0.0.1:3000/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
       interval: 30s
       timeout: 5s
       retries: 3

@@ -53,12 +53,54 @@ const {
   };
   validateGeminiApiKeyFormat: (rawKey: unknown) => { ok: boolean; apiKey: string; error?: string };
 };
+const { createServerAuditLog, auditContextFromRequest } = require('./utils/serverAuditLog.cjs') as {
+  createServerAuditLog: (options: { filePath?: string; maxBytes?: number; maxFiles?: number }) => {
+    filePath: string;
+    log: (event: string, details?: Record<string, unknown>, context?: Record<string, unknown>) => void;
+  };
+  auditContextFromRequest: (
+    req: Request,
+    user?: { id?: string; username?: string }
+  ) => Record<string, unknown>;
+};
+const { createBackupScheduler } = require('./utils/backupScheduler.cjs') as {
+  createBackupScheduler: (options: {
+    db: { backupToPath: (dir: string, name: string) => Promise<{ filePath: string; fileName: string; sizeBytes: number }> };
+    backupDir: string;
+    intervalHours: number;
+    retention: number;
+    remoteDir?: string;
+    runOnStart?: boolean;
+    logger?: (line: string) => void;
+  }) => {
+    runOnce: () => Promise<unknown>;
+    status: () => {
+      running: boolean;
+      lastSuccessAt: string | null;
+      lastFailureAt: string | null;
+      lastError: string | null;
+      lastFileName: string | null;
+      lastSizeBytes: number;
+    };
+    stop: () => void;
+  };
+};
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const LAN_MODE = process.argv.includes('--lan');
 const LISTEN_HOST = process.env.HOST?.trim() || (LAN_MODE ? '0.0.0.0' : '127.0.0.1');
+// Only enable when the app is guaranteed to sit behind a trusted reverse proxy
+// (e.g. the nginx service in docker-compose.prod.yml), otherwise clients could
+// spoof X-Forwarded-For and dodge per-IP login throttling.
+const TRUST_PROXY = (() => {
+  const raw = process.env.TRUST_PROXY?.trim();
+  if (!raw || raw === 'false' || raw === '0') return null;
+  if (raw === 'true') return 1;
+  const hops = Number(raw);
+  return Number.isSafeInteger(hops) && hops > 0 ? hops : raw;
+})();
 const configuredSessionSecret = process.env.SESSION_SECRET?.trim();
 const externallyBound = !['127.0.0.1', 'localhost', '::1'].includes(LISTEN_HOST);
 if (externallyBound && Buffer.byteLength(configuredSessionSecret || '', 'utf8') < 32) {
@@ -104,6 +146,23 @@ const DEFAULT_BOOT_USERS: User[] = [
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 
 const sqliteDb = createNodeSqliteStorage(nodeDbPath);
+
+const auditLog = createServerAuditLog({
+  filePath: process.env.ERP_AUDIT_LOG_PATH?.trim()
+    ? path.resolve(process.env.ERP_AUDIT_LOG_PATH.trim())
+    : path.join(path.dirname(sqliteDb.dbPath), 'erp_audit.log'),
+  maxBytes: Number(process.env.ERP_AUDIT_LOG_MAX_BYTES || 10 * 1024 * 1024),
+  maxFiles: Number(process.env.ERP_AUDIT_LOG_MAX_FILES || 5),
+});
+
+function auditServerEvent(
+  event: string,
+  req: Request,
+  user?: { id?: string; username?: string },
+  details: Record<string, unknown> = {},
+): void {
+  auditLog.log(event, details, auditContextFromRequest(req, user));
+}
 
 let cachedAiClient: { client: GoogleGenAI; apiKey: string } | null = null;
 
@@ -342,7 +401,9 @@ function hashErpPassword(plain: string): string {
 }
 
 function getLoginAttemptKey(req: Request, username: string): string {
-  return `${req.socket.remoteAddress || 'unknown'}:${username}`;
+  // `req.ip` honours the configured trust-proxy setting, so each real client is
+  // throttled separately when deployed behind nginx.
+  return `${req.ip || req.socket.remoteAddress || 'unknown'}:${username}`;
 }
 
 function isLoopbackRequest(req: Request): boolean {
@@ -767,7 +828,78 @@ function canCallerMutateStoreKey(caller: User, roles: Role[], key: string, value
 
 async function startServer() {
   const app = express();
+  if (TRUST_PROXY !== null) {
+    app.set('trust proxy', TRUST_PROXY);
+  }
   app.use(express.json({ limit: '25mb' }));
+
+  let backupScheduler: { stop: () => void; status?: () => { lastSuccessAt: string | null; lastFailureAt: string | null; lastSizeBytes: number } } | null = null;
+
+  app.get('/health', (_req: Request, res: Response) => {
+    // A cheap `SELECT 1` proves the connection is usable, unlike a file-exists
+    // check which stays true when the database is corrupt or locked.
+    const dbReady = sqliteDb.ping();
+    const sizeBytes = dbReady && fs.existsSync(sqliteDb.dbPath) ? fs.statSync(sqliteDb.dbPath).size : 0;
+    res.status(dbReady ? 200 : 503).json({
+      ok: dbReady,
+      status: dbReady ? 'ok' : 'database_unavailable',
+      uptimeSeconds: Math.round(process.uptime()),
+      db: { sizeBytes, walSizeBytes: fs.existsSync(`${sqliteDb.dbPath}-wal`) ? fs.statSync(`${sqliteDb.dbPath}-wal`).size : 0 },
+    });
+  });
+
+  app.get('/metrics', (req: Request, res: Response) => {
+    const metricsToken = process.env.METRICS_TOKEN?.trim();
+    if (metricsToken) {
+      const header = req.get('authorization') || '';
+      const provided = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+      const a = Buffer.from(provided);
+      const b = Buffer.from(metricsToken);
+      const authorized = a.length === b.length && crypto.timingSafeEqual(a, b);
+      if (!authorized) {
+        res.status(401).json({ ok: false, error: 'Unauthorized' });
+        return;
+      }
+    } else if (!isLoopbackRequest(req)) {
+      res.status(404).end();
+      return;
+    }
+
+    const mem = process.memoryUsage();
+    const dbSize = fs.existsSync(sqliteDb.dbPath) ? fs.statSync(sqliteDb.dbPath).size : 0;
+    const walSize = fs.existsSync(`${sqliteDb.dbPath}-wal`) ? fs.statSync(`${sqliteDb.dbPath}-wal`).size : 0;
+    const backupStatus = backupScheduler?.status?.() ?? null;
+    const backupSuccessTs = backupStatus?.lastSuccessAt
+      ? Math.floor(new Date(backupStatus.lastSuccessAt).getTime() / 1000)
+      : 0;
+    const lines = [
+      '# HELP erp_up Application liveness (1 = up).',
+      '# TYPE erp_up gauge',
+      'erp_up 1',
+      '# HELP erp_uptime_seconds Process uptime in seconds.',
+      '# TYPE erp_uptime_seconds gauge',
+      `erp_uptime_seconds ${Math.round(process.uptime())}`,
+      '# HELP erp_memory_rss_bytes Resident memory.',
+      '# TYPE erp_memory_rss_bytes gauge',
+      `erp_memory_rss_bytes ${mem.rss}`,
+      `erp_memory_heap_used_bytes ${mem.heapUsed}`,
+      '# HELP erp_db_size_bytes SQLite database file size.',
+      '# TYPE erp_db_size_bytes gauge',
+      `erp_db_size_bytes ${dbSize}`,
+      `erp_db_wal_size_bytes ${walSize}`,
+      '# HELP erp_backup_last_success_timestamp_seconds Unix time of the last successful backup (0 = never).',
+      '# TYPE erp_backup_last_success_timestamp_seconds gauge',
+      `erp_backup_last_success_timestamp_seconds ${backupSuccessTs}`,
+      '# HELP erp_backup_last_size_bytes Size of the last successful backup.',
+      '# TYPE erp_backup_last_size_bytes gauge',
+      `erp_backup_last_size_bytes ${backupStatus?.lastSizeBytes || 0}`,
+      '# HELP erp_backup_last_failed Whether the most recent scheduled backup failed (1 = failed).',
+      '# TYPE erp_backup_last_failed gauge',
+      `erp_backup_last_failed ${backupStatus?.lastFailureAt && backupStatus.lastFailureAt > (backupStatus.lastSuccessAt || '') ? 1 : 0}`,
+    ];
+    res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.send(`${lines.join('\n')}\n`);
+  });
 
   app.get('/api/storage/bootstrap', (req: Request, res: Response) => {
     const verified = verifySessionToken(extractRequestToken(req));
@@ -777,7 +909,7 @@ async function startServer() {
     const settingsObj = settingsRes.found && settingsRes.value && typeof settingsRes.value === 'object'
       ? (settingsRes.value as { companyName?: string })
       : {};
-    const stats = sqliteDb.getStats();
+    const stats = sqliteDb.getStats({ skipIntegrity: true });
 
     if (activeUser) {
       sqliteDb.revokeSession(verified.sessionId);
@@ -874,6 +1006,7 @@ async function startServer() {
     sqliteDb.setItem('erp_auth', 'true');
     const token = signSessionToken(configuredUser.id);
     setSessionCookie(res, req, token);
+    auditServerEvent('auth.setup', req, configuredUser, { roleId: 'admin' });
     const { passwordHash: _omitPasswordHash, ...safeUser } = configuredUser;
     res.json({ ok: true, token, user: safeUser });
   });
@@ -895,6 +1028,7 @@ async function startServer() {
     const attemptKey = getLoginAttemptKey(req, normalizedInput);
     if (isLoginRateLimited(attemptKey)) {
       res.setHeader('Retry-After', String(Math.ceil(LOGIN_ATTEMPT_WINDOW_MS / 1000)));
+      auditServerEvent('auth.login.rate_limited', req, { username: normalizedInput });
       res.status(429).json({ ok: false, error: 'محاولات دخول كثيرة. أعد المحاولة بعد ١٥ دقيقة.', reasonCode: 'rate_limited' });
       return;
     }
@@ -906,6 +1040,7 @@ async function startServer() {
       const lockStatus = isAccountLocked(lockedUser);
       if (lockStatus.locked) {
         const remainingMinutes = Math.ceil((new Date(lockStatus.lockedUntil!).getTime() - Date.now()) / 60000);
+        auditServerEvent('auth.login.account_locked', req, { username: normalizedInput }, { lockedUntil: lockStatus.lockedUntil });
         res.status(423).json({
           ok: false,
           error: `الحساب مقفل مؤقتاً بسبب محاولات دخول فاشلة متكررة. يرجى المحاولة بعد ${remainingMinutes} دقيقة.`,
@@ -921,6 +1056,7 @@ async function startServer() {
     if (!matched) {
       recordFailedLogin(attemptKey);
       recordFailedLoginToDb(normalizedInput);
+      auditServerEvent('auth.login.failed', req, { username: normalizedInput }, { reason: 'not_found' });
       res.status(401).json({ ok: false, error: 'اسم المستخدم أو كلمة المرور غير صحيحة.', reasonCode: 'not_found' });
       return;
     }
@@ -928,6 +1064,7 @@ async function startServer() {
     if (matched.isActive === false) {
       recordFailedLogin(attemptKey);
       recordFailedLoginToDb(normalizedInput);
+      auditServerEvent('auth.login.failed', req, matched, { reason: 'disabled' });
       res.status(403).json({
         ok: false,
         error: 'هذا الحساب موقوف حالياً. يرجى مراجعة مدير النظام لتفعيله.',
@@ -940,6 +1077,7 @@ async function startServer() {
     if (!matched.passwordHash) {
       recordFailedLogin(attemptKey);
       recordFailedLoginToDb(normalizedInput);
+      auditServerEvent('auth.login.failed', req, matched, { reason: 'no_password' });
       res.status(401).json({
         ok: false,
         error: 'لم يتم تعيين كلمة مرور لهذا الحساب بعد. يرجى تعيينها من شاشة إدارة المستخدمين.',
@@ -950,6 +1088,7 @@ async function startServer() {
     if (!verifyErpPasswordHash(rawPassword, matched.passwordHash)) {
       recordFailedLogin(attemptKey);
       recordFailedLoginToDb(normalizedInput);
+      auditServerEvent('auth.login.failed', req, matched, { reason: 'invalid_password' });
       res.status(401).json({
         ok: false,
         error: 'اسم المستخدم أو كلمة المرور غير صحيحة.',
@@ -979,6 +1118,9 @@ async function startServer() {
 
     const token = signSessionToken(matched.id);
     setSessionCookie(res, req, token);
+    auditServerEvent('auth.login.success', req, matched, {
+      passwordUpgraded: Boolean(upgradedPasswordHash),
+    });
     const { passwordHash: _omitPasswordHash, ...safeUser } = persistedUser;
     res.json({
       ok: true,
@@ -1008,6 +1150,8 @@ async function startServer() {
     setSessionCookie(res, req, token);
     sqliteDb.setItem('erp_current_user_id', target.id);
     sqliteDb.setItem('erp_active_report_user_id', target.id);
+    const actor = users.find((u) => u.id === req.sessionUserId);
+    auditServerEvent('auth.switch_user', req, actor, { targetUserId: target.id });
     res.json({ ok: true, token, userId: target.id });
   });
 
@@ -1018,6 +1162,7 @@ async function startServer() {
     }
     const session = verifySessionToken(extractRequestToken(req));
     if (session) sqliteDb.revokeSession(session.sessionId);
+    if (session) auditServerEvent('auth.logout', req, { id: session.userId, username: 'unknown' });
     clearSessionCookie(res, req);
     res.json({ ok: true });
   });
@@ -1041,6 +1186,30 @@ async function startServer() {
     const activeRole = ctx.roles.find((role) => role.id === ctx.caller.roleId) || null;
     res.json({ ...loaded, stores, revisionByKey, sessionContext: { user: safeUser, role: activeRole } });
   });
+
+  const BUSINESS_ERROR_CODES = new Set([
+    'NEGATIVE_STOCK',
+    'INVALID_STOCK_QUANTITY',
+    'INVALID_INVOICE',
+    'INVALID_INVOICE_TOTAL',
+    'INVALID_INVOICE_PAID',
+    'INVOICE_OVERPAID',
+    'INVALID_INVOICE_ITEMS',
+    'INVALID_INVOICE_ITEM',
+    'INVALID_INVOICE_QUANTITY',
+    'INVALID_INVOICE_PRICE',
+    'INVALID_INVOICE_DISCOUNT',
+    'INVALID_INVOICE_PARTY',
+    'CREDIT_LIMIT_EXCEEDED',
+    'BUSINESS_RULE_VIOLATION',
+  ]);
+
+  const storageErrorStatus = (code?: string): number => {
+    if (code === 'STORE_REVISION_CONFLICT') return 409;
+    if (code === 'MISSING_STORE_REVISION') return 428;
+    if (code && BUSINESS_ERROR_CODES.has(code)) return 422;
+    return 400;
+  };
 
   app.post('/api/storage/set', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
     try {
@@ -1069,12 +1238,20 @@ async function startServer() {
         { [key]: safeValue },
         { [key]: expectedRevision as number }
       );
+      auditServerEvent('storage.set', req, ctx.caller, { key, revision: result.revisions?.[key] });
       res.json(result);
     } catch (err: unknown) {
-      const error = err as { code?: string; message?: string };
-      const status = error.code === 'STORE_REVISION_CONFLICT' ? 409
-        : error.code === 'MISSING_STORE_REVISION' ? 428 : 400;
-      res.status(status).json({ ok: false, error: error.message || 'تعذر حفظ البيانات في قاعدة البيانات.' });
+      const error = err as { code?: string; message?: string; details?: unknown };
+      auditServerEvent('storage.set_rejected', req, getActiveCallerWithRoles(req)?.caller, {
+        code: error.code || 'unknown',
+        key: typeof req.body?.key === 'string' ? req.body.key : undefined,
+      });
+      res.status(storageErrorStatus(error.code)).json({
+        ok: false,
+        error: error.message || 'تعذر حفظ البيانات في قاعدة البيانات.',
+        code: error.code,
+        details: error.details,
+      });
     }
   });
 
@@ -1113,12 +1290,21 @@ async function startServer() {
           mergeScopedStoreValue(ctx.caller, ctx.roles, key, safeEntries[key])
         );
       }
-      res.json(sqliteDb.setBatch(safeEntries, expectedRevisions));
+      const result = sqliteDb.setBatch(safeEntries, expectedRevisions);
+      auditServerEvent('storage.batch', req, ctx.caller, { keys: Object.keys(safeEntries) });
+      res.json(result);
     } catch (err: unknown) {
-      const error = err as { code?: string; message?: string };
-      const status = error.code === 'STORE_REVISION_CONFLICT' ? 409
-        : error.code === 'MISSING_STORE_REVISION' ? 428 : 400;
-      res.status(status).json({ ok: false, error: error.message || 'تعذر حفظ الدفعة في قاعدة البيانات.' });
+      const error = err as { code?: string; message?: string; details?: unknown };
+      auditServerEvent('storage.batch_rejected', req, getActiveCallerWithRoles(req)?.caller, {
+        code: error.code || 'unknown',
+        keys: req.body?.entries && typeof req.body.entries === 'object' ? Object.keys(req.body.entries) : [],
+      });
+      res.status(storageErrorStatus(error.code)).json({
+        ok: false,
+        error: error.message || 'تعذر حفظ الدفعة في قاعدة البيانات.',
+        code: error.code,
+        details: error.details,
+      });
     }
   });
 
@@ -1146,12 +1332,21 @@ async function startServer() {
         res.status(403).json({ ok: false, error: 'لا يمكن حذف قسم كامل عند تقييد الحساب بمستودعات محددة.' });
         return;
       }
-      res.json(sqliteDb.removeItem(key, expectedRevision));
+      const removeResult = sqliteDb.removeItem(key, expectedRevision);
+      auditServerEvent('storage.remove', req, ctx.caller, { key });
+      res.json(removeResult);
     } catch (err: unknown) {
-      const error = err as { code?: string; message?: string };
-      const status = error.code === 'STORE_REVISION_CONFLICT' ? 409
-        : error.code === 'MISSING_STORE_REVISION' ? 428 : 400;
-      res.status(status).json({ ok: false, error: error.message || 'تعذر حذف المفتاح.' });
+      const error = err as { code?: string; message?: string; details?: unknown };
+      auditServerEvent('storage.remove_rejected', req, getActiveCallerWithRoles(req)?.caller, {
+        code: error.code || 'unknown',
+        key: typeof req.body?.key === 'string' ? req.body.key : undefined,
+      });
+      res.status(storageErrorStatus(error.code)).json({
+        ok: false,
+        error: error.message || 'تعذر حذف المفتاح.',
+        code: error.code,
+        details: error.details,
+      });
     }
   });
 
@@ -1159,7 +1354,13 @@ async function startServer() {
     if (!requireAnyPermission(req, res, ['manage_backup', 'manage_users'])) return;
     try {
       const { entries } = (req.body || {}) as { entries?: Record<string, unknown> };
-      res.json(sqliteDb.migrateFromLegacy(entries || {}));
+      const result = sqliteDb.migrateFromLegacy(entries || {});
+      const migrateCtx = getActiveCallerWithRoles(req);
+      auditServerEvent('storage.migrate', req, migrateCtx?.caller, {
+        importedCount: result.importedCount,
+        keys: Object.keys(entries || {}),
+      });
+      res.json(result);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'تعذر ترحيل البيانات السابقة.';
       res.status(400).json({ ok: false, error: msg });
@@ -1190,6 +1391,7 @@ async function startServer() {
       const exportDir = path.resolve(path.dirname(sqliteDb.dbPath), 'exports');
       const exportName = `erp_backup_${Date.now()}.sqlite`;
       const backupRes = await sqliteDb.backupToPath(exportDir, exportName);
+      auditServerEvent('backup.export', req, ctx.caller, { fileName: backupRes.fileName, sizeBytes: backupRes.sizeBytes });
       res.download(backupRes.filePath, backupRes.fileName, () => {
         try {
           if (fs.existsSync(backupRes.filePath)) {
@@ -1221,6 +1423,8 @@ async function startServer() {
       }
       sqliteDb.setEncryptedSecret('gemini_api_key', validation.apiKey);
       cachedAiClient = null;
+      const aiCtx = getActiveCallerWithRoles(req);
+      auditServerEvent('settings.ai_key.set', req, aiCtx?.caller);
       res.json(buildAiStatusPayload());
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'تعذر تشفير وحفظ مفتاح API.';
@@ -1232,6 +1436,8 @@ async function startServer() {
     if (!requireAnyPermission(req, res, ['manage_settings'])) return;
     sqliteDb.deleteEncryptedSecret('gemini_api_key');
     cachedAiClient = null;
+    const aiCtx = getActiveCallerWithRoles(req);
+    auditServerEvent('settings.ai_key.delete', req, aiCtx?.caller);
     res.json(buildAiStatusPayload());
   });
 
@@ -1407,7 +1613,35 @@ async function startServer() {
     console.warn('LAN mode uses plain HTTP; restrict access to a trusted network or use HTTPS/VPN.');
   }
 
+  if (process.env.ERP_BACKUP_ENABLED !== 'false') {
+    const intervalHours = Number(process.env.ERP_BACKUP_INTERVAL_HOURS || 24);
+    const retention = Number(process.env.ERP_BACKUP_RETENTION || 30);
+    const backupDir = process.env.ERP_BACKUP_DIR?.trim()
+      ? path.resolve(process.env.ERP_BACKUP_DIR.trim())
+      : path.join(path.dirname(sqliteDb.dbPath), 'backups');
+    const remoteDir = process.env.ERP_BACKUP_REMOTE_DIR?.trim() || undefined;
+    try {
+      backupScheduler = createBackupScheduler({
+        db: sqliteDb,
+        backupDir,
+        intervalHours: Number.isFinite(intervalHours) && intervalHours > 0 ? intervalHours : 24,
+        retention: Number.isSafeInteger(retention) && retention > 0 ? retention : 30,
+        remoteDir,
+        runOnStart: process.env.ERP_BACKUP_RUN_ON_START !== 'false',
+        logger: (line) => console.log(line),
+      });
+      console.log(
+        `[backup] scheduler enabled: every ${Number.isFinite(intervalHours) && intervalHours > 0 ? intervalHours : 24}h, ` +
+        `retention ${Number.isSafeInteger(retention) && retention > 0 ? retention : 30}, dir ${backupDir}` +
+        `${remoteDir ? `, remote ${remoteDir}` : ''}`
+      );
+    } catch (error) {
+      console.error(`[backup] scheduler disabled: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+
   const shutdown = () => {
+    backupScheduler?.stop();
     sqliteDb.checkpointAndClose();
     server.close(() => process.exit(0));
     server.closeAllConnections?.();

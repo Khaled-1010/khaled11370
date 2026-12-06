@@ -42,6 +42,14 @@ docker compose exec app node scripts/docker-setup-admin.mjs
 
 تُحفظ قاعدة البيانات ومفتاح تشفير الإعدادات في Docker named volume باسم `erp_data`، وتبقى بعد `docker compose down` أو إعادة بناء الصورة. **لا تستخدم `docker compose down -v`** إلا إذا كنت تقصد حذف بيانات النظام نهائيًا. الـ volume ليس نسخة احتياطية؛ صدّر النسخ الاحتياطية من واجهة النظام واحفظها خارج جهاز الخادم. حدّث الصورة باستخدام `docker compose up --build -d`، وتحقق من الصحة عبر `docker compose ps`.
 
+### النسخ الاحتياطي المجدول والمراقبة
+
+- الخادم ينشئ نسخة احتياطية متسقة كل 24 ساعة افتراضيًا (`ERP_BACKUP_ENABLED`, `ERP_BACKUP_INTERVAL_HOURS`, `ERP_BACKUP_RETENTION`) مع بصمة SHA-256، ويحتفظ بآخر 30 نسخة.
+- اضبط `ERP_BACKUP_REMOTE_DIR` (أو `ERP_BACKUP_REMOTE_PATH` في Docker) إلى NAS أو قرص خارجي أو مجلد سحابي؛ النسخة على نفس قرص الخادم لا تحمي من تعطل القرص.
+- لنسخة فورية أو جدولة خارجية عبر cron أو Task Scheduler: `npm run backup:now`.
+- `GET /health` يعيد 200 فقط إذا كانت قاعدة البيانات قابلة للاستعلام، و`GET /metrics` يعرض مقاييس Prometheus محمية بـ`METRICS_TOKEN`.
+- أحداث الدخول والفشل وتغييرات البيانات والتصدير تُسجَّل في `erp_audit.log` (JSON Lines) خارج قاعدة البيانات.
+
 ## تحديثات تطبيق Electron
 
 يتضمن تطبيق سطح المكتب Electron Updater لنسخ Windows المثبتة عبر NSIS: يفحص وجود إصدار أحدث بعد بدء التشغيل، وينزّله في الخلفية، ثم يطلب تأكيد إعادة التشغيل لتثبيته. لا يدعم مسار التحديث هذا توزيعات Portable أو ZIP.
@@ -52,10 +60,10 @@ docker compose exec app node scripts/docker-setup-admin.mjs
 
 ### إصدار نسخة جديدة
 
-1. حدّث `version` في `package.json` (مثلًا من `1.0.16` إلى `1.0.17`) مع تضمين التغييرات في commit.
+1. حدّث `version` في `package.json` (مثلًا من `1.0.17` إلى `1.0.18`) مع تضمين التغييرات في commit.
 2. أنشئ الوسم المطابق وادفعه مع الفرع:
    ```powershell
-   git tag v1.0.17
+   git tag v1.0.18
    git push origin main --tags
    ```
 3. يتحقق الـ workflow من تطابق الوسم مع `version`، ثم يشغّل الاختبارات وفحص TypeScript، وينشئ **مسودة إصدار واحدة**، ويبني مثبت NSIS دون نشر تلقائي، ثم يرفع المثبت و`.blockmap` و`latest.yml` و`SHA256SUMS.txt` إلى المسودة نفسها، ويتحقق من وجودها جميعًا قبل نشر الإصدار. هذا الترتيب ضروري لأن GitHub قد يفعّل الإصدارات غير القابلة للتعديل، ولأن نشر electron-builder التلقائي قد ينشئ مسودتين منفصلتين ويفقد `.blockmap`.

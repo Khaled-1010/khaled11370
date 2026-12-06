@@ -1,7 +1,7 @@
 {
   "name": "erp-warehouse-system",
   "private": true,
-  "version": "1.0.17",
+  "version": "1.0.18",
   "description": "نظام متكامل لإدارة المخازن والمحاسبة المالية",
   "author": "ERP Warehouse Accounting",
   "repository": {
@@ -17,6 +17,7 @@
     "start:lan": "node server.ts --lan",
     "start:auto": "node server.ts --auto-port",
     "test": "node --import tsx --test",
+    "backup:now": "node scripts/backup-now.mjs",
     "boot": "node scripts/boot-app.mjs",
     "boot:web": "node scripts/boot-app.mjs --web",
     "boot:dev": "node scripts/boot-app.mjs --dev",

@@ -233,7 +233,16 @@ const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ boots
     }, []);
 
     const [emailAlertBanner, setEmailAlertBanner] = useState<{ text: string; mailtoUrl?: string } | null>(null);
-    const [storageProblem, setStorageProblem] = useState<{ type: string; message: string } | null>(null);
+    const [storageProblem, setStorageProblem] = useState<{ type: string; message: string } | null>(() =>
+        bootstrapInfo.mode === 'browser-local'
+            ? {
+                  type: 'error',
+                  message:
+                      'تعذر الاتصال بقاعدة بيانات الخادم. يعمل التطبيق الآن بوضع التخزين المحلي للمتصفح ' +
+                      'ولن تُزامن البيانات مع الخادم. لا تُدخل بيانات حقيقية قبل استعادة الاتصال.',
+              }
+            : null
+    );
     const isSendingEmailRef = useRef(false);
 
     useEffect(() => {

@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 const { validateJournalEntries } = require('../utils/ledgerValidation.cjs');
+const { BUSINESS_KEYS, validateBusinessState } = require('../utils/businessRules.cjs');
 const { maskGeminiApiKey, validateGeminiApiKeyFormat } = require('../utils/aiKeyHelpers.cjs');
 
 const ALLOWED_SECRET_NAMES = new Set(['gemini_api_key']);
@@ -352,6 +353,30 @@ function initSqliteDatabase(dbFilePath) {
         };
     }
 
+    function assertBusinessIntegrity(overrides = {}) {
+        const changedKeys = Object.keys(overrides).filter((key) => BUSINESS_KEYS.has(key));
+        if (changedKeys.length === 0) return;
+
+        const previousState = {};
+        const nextState = {};
+        for (const key of BUSINESS_KEYS) {
+            const row = stmtSelectOne.get(key);
+            const current = row ? JSON.parse(row.payload) : [];
+            previousState[key] = current;
+            nextState[key] = Object.prototype.hasOwnProperty.call(overrides, key)
+                ? overrides[key]
+                : current;
+        }
+
+        const result = validateBusinessState(previousState, nextState, changedKeys);
+        if (!result.ok) {
+            throw Object.assign(new Error(result.error || 'BUSINESS_RULE_VIOLATION'), {
+                code: result.code || 'BUSINESS_RULE_VIOLATION',
+                details: result.details,
+            });
+        }
+    }
+
     function assertJournalIntegrity(overrides = {}) {
         const journalResult = Object.prototype.hasOwnProperty.call(overrides, 'erp_journal_entries')
             ? { found: true, value: overrides.erp_journal_entries }
@@ -374,6 +399,9 @@ function initSqliteDatabase(dbFilePath) {
         }
         if (key === 'erp_journal_entries' || key === 'erp_accounts') {
             assertJournalIntegrity({ [key]: value });
+        }
+        if (BUSINESS_KEYS.has(key)) {
+            assertBusinessIntegrity({ [key]: value });
         }
         const nowIso = new Date().toISOString();
         const payload = serializeValue(value);
@@ -438,6 +466,7 @@ function initSqliteDatabase(dbFilePath) {
         ) {
             assertJournalIntegrity(entries);
         }
+        assertBusinessIntegrity(entries);
         const result = runBatchTx(entries, expectedRevisions);
         return { ok: true, ...result };
     }
@@ -507,6 +536,16 @@ function initSqliteDatabase(dbFilePath) {
         return { ok: true, ...result };
     }
 
+    /** Cheap liveness probe for /health: does not scan the whole database. */
+    function ping() {
+        try {
+            const row = db.prepare('SELECT 1 AS ok').get();
+            return Boolean(row && row.ok === 1);
+        } catch {
+            return false;
+        }
+    }
+
     function verifyIntegrity() {
         const checkRows = db.pragma('integrity_check');
         const messages = Array.isArray(checkRows)
@@ -517,7 +556,7 @@ function initSqliteDatabase(dbFilePath) {
         return { ok: integrityOk, status };
     }
 
-    function getStats() {
+    function getStats(options = {}) {
         const rows = stmtSelectAll.all();
         const storeCounts = {};
         let totalRows = 0;
@@ -530,7 +569,9 @@ function initSqliteDatabase(dbFilePath) {
             }
         }
         const journalModeRow = db.pragma('journal_mode', { simple: true });
-        const integrity = verifyIntegrity();
+        // `integrity_check` scans the whole database; skip it on hot paths such
+        // as bootstrap and let the explicit stats endpoint run it on demand.
+        const integrity = options.skipIntegrity === true ? null : verifyIntegrity();
         const walPath = `${resolvedDbPath}-wal`;
         const migratedRow = stmtGetMeta.get('legacy_migrated_at');
 
@@ -541,8 +582,8 @@ function initSqliteDatabase(dbFilePath) {
             sizeBytes: safeFileSize(resolvedDbPath),
             walSizeBytes: safeFileSize(walPath),
             journalMode: String(journalModeRow || 'wal'),
-            integrityOk: integrity.ok,
-            integrityStatus: integrity.status,
+            integrityOk: integrity ? integrity.ok : null,
+            integrityStatus: integrity ? integrity.status : 'skipped',
             storeKeysCount: rows.length,
             totalRows,
             storeCounts,
@@ -675,6 +716,7 @@ function initSqliteDatabase(dbFilePath) {
         setBatch,
         removeItem,
         migrateFromLegacy,
+        ping,
         verifyIntegrity,
         getStats,
         backupToPath,
