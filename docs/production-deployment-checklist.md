@@ -38,7 +38,10 @@
 - [ ] تعبئة جميع القيم الحقيقية (ليس القيم التجريبية)
 - [ ] ضبط `NODE_ENV=production`
 - [ ] ضبط `PORT=3000` و `HOST=0.0.0.0` (للاستماع على جميع الواجهات)
-- [ ] ضبط `ERP_DB_PATH` إلى مسار قاعدة البيانات على القرص
+- [ ] ضبط `POSTGRES_PASSWORD` بقيمة قوية، و`POSTGRES_USER`/`POSTGRES_DB` عند الحاجة
+- [ ] تأكيد `ERP_DB_BACKEND=postgres` (أو ترك `DATABASE_URL` مضبوطًا) و`DATABASE_SSL` حسب الخادم
+- [ ] إبقاء `ERP_DB_PATH` كمسار رجوع SQLite فقط عند التعطيل الطارئ
+- [ ] ضبط `SETTINGS_ENCRYPTION_KEY` **بنفس القيمة السابقة** قبل ترحيل أي أسرار مشفرة
 - [ ] ضبط إعدادات SMTP إذا كانت التنبيهات البريدية مطلوبة
 - [ ] ضبط `GEMINI_API_KEY` إذا كان التحليل الذكي مطلوباً (اختياري)
 - [ ] ضبط `ERP_BACKUP_INTERVAL_HOURS` و`ERP_BACKUP_RETENTION` حسب سياسة الاحتفاظ
@@ -48,15 +51,19 @@
 - [ ] إضافة `.env.production` إلى `.gitignore` (مفعل بالفعل)
 - [ ] ملاحظة: `.env.production.example` أصبح متتبعاً في Git (لا يحتوي أسراراً)
 
-### 5. قاعدة البيانات (SQLite)
+### 5. قاعدة البيانات (PostgreSQL إنتاجي / SQLite احتياطي)
+- [ ] التحقق من أن خدمة `postgres` صحية (`docker compose ps` تظهر `healthy`) وأن volume `erp_pgdata` موجود
+- [ ] عدم نشر منفذ 5432 على المضيف؛ الوصول من شبكة Compose الداخلية فقط
+- [ ] تنفيذ الترحيل من SQLite عند وجود بيانات قديمة: `scripts/migrate-sqlite-to-postgres.mjs` (ابدأ بـ`--dry-run`)
+- [ ] الحفاظ على نفس `SETTINGS_ENCRYPTION_KEY` أو ملف `.erp_secrets.key` ليبقى مفتاح Gemini قابلًا للفك
 - [ ] التأكد من وجود مجلد البيانات مع صلاحيات قراءة/كتابة للمستخدم الذي يشغل التطبيق
-- [ ] المجدول المدمج ينشئ نسخة كل 24 ساعة افتراضياً مع بصمة SHA-256 واحتفاظ 30 نسخة
+- [ ] المجدول المدمج ينشئ نسخة كل 24 ساعة افتراضياً: JSON منطقي مع PostgreSQL أو ملف SQLite مع SQLite، مع بصمة SHA-256 واحتفاظ 30 نسخة
 - [ ] التأكد من أن النسخة الخارجية (`ERP_BACKUP_REMOTE_PATH`) على وسيط مختلف فعلاً عن قرص الخادم
 - [ ] على Linux: منح مستخدم التطبيق داخل الحاوية (UID 1000) صلاحية الكتابة على مجلد النسخ الخارجي، مثال: `sudo mkdir -p backups/remote && sudo chown 1000:1000 backups/remote`
-- [ ] التحقق من سجل الخادم بعد أول تشغيل لظهور `backup.completed` وليس `backup.failed`
+- [ ] التحقق من سجل الخادم بعد أول تشغيل لظهور `[db] backend=postgres` و`backup.completed` وليس `backup.failed`
 - [ ] اختبار استعادة النسخة الاحتياطية على نظام منفصل
 - [ ] للتحقق اليدوي/الجدولة الخارجية: `node scripts/backup-now.mjs` أو `npm run backup:now`
-- [ ] تأكد من تفعيل وضع WAL في SQLite (مفعل افتراضياً في الكود)
+- [ ] تأكد من تفعيل وضع WAL عند الرجوع إلى SQLite (مفعل افتراضياً في الكود)
 
 ### 6. جدران الحماية والشبكة
 - [ ] فتح منافذ TCP 80 و 443 فقط على جدار حماية الخادم
@@ -103,7 +110,8 @@
 **الأسلوب أ: Docker Compose (موصى به للإنتاج):**
 ```powershell
 Copy-Item .env.production.example .env.production
-# اضبط ERP_DOMAIN و CERTBOT_EMAIL و SESSION_SECRET بقيم إنتاجية
+# اضبط ERP_DOMAIN و CERTBOT_EMAIL و SESSION_SECRET و POSTGRES_PASSWORD بقيم إنتاجية
+# عند وجود بيانات SQLite قديمة: رحّلها أولًا (راجع قسم الترقية في README)
 .\scripts\start-production.ps1 -Mode docker
 ```
 
@@ -111,6 +119,8 @@ Copy-Item .env.production.example .env.production
 ```powershell
 Copy-Item .env.production.example .env.production
 # تعديل .env.production بالقيم الحقيقية
+$env:DATABASE_URL = 'postgresql://erp:password@localhost:5432/erp'
+$env:ERP_DB_BACKEND = 'postgres'
 .\scripts\start-production.ps1 -Mode local
 $env:NODE_ENV = "production"
 node server.ts
@@ -125,7 +135,7 @@ node server.ts
 - [ ] جدولة نسخ احتياطي يومي إضافي عبر `node scripts/backup-now.mjs` (cron/Task Scheduler) إذا لزم
 - [ ] خطة استعادة من الكوارث ( disaster recovery plan ) مع تجربة استعادة شهرية موثقة
 - [ ] تحديث اعتمادات npm بانتظام وفحص الثغرات (`npm audit`)
-- [ ] مراقبة استهلاك القرص لأن قاعدة بيانات SQLite تنمو مع الوقت
+- [ ] مراقبة استهلاك القرص: حجم PostgreSQL (`erp_pgdata`) أو ملف SQLite حسب المحرك النشط
 
 ---
 
@@ -136,9 +146,10 @@ node server.ts
 | شهادة توقيع الكود مفعّلة | ☐ | إلزامي للتوزيع العام |
 | HTTPS نشط وشهادة SSL صالحة | ☐ | إلزامي للإنتاج |
 | `SESSION_SECRET` ثابت وموجّه | ☐ | إلزامي للإنتاج |
-| جميع الاختبارات التلقائية ناجحة (54/54) | ✅ | تم التحقق |
+| جميع الاختبارات التلقائية ناجحة (59/59) | ✅ | تم التحقق |
 | فحص TypeScript ناجح بدون أخطاء | ✅ | تم التحقق |
-| copia احتياطية للقاعدة جاهزة | ☐ | مطلوب قبل النشر |
+| نسخة احتياطية للقاعدة جاهزة | ☐ | مطلوب قبل النشر |
+| ترحيل SQLite → PostgreSQL مُختبر على نسخة حقيقية | ☐ | مطلوب عند الترقية |
 | جدار الحماية مضبوط (منافذ 80/443 فقط) | ☐ | مطلوب للإنتاج |
 | خطة استعادة من الكوارث موثقة | ☐ | موصى به |
 
@@ -172,7 +183,8 @@ docker compose -f docker-compose.prod.yml --env-file .env.production up -d
 | المكون | الحالة | التنفيذ |
 |--------|--------|----------|
 | قفل الحساب بعد محاولات فاشلة | ✅ مكتمل | `types.ts`, `server.ts`, `electron/main.cjs` |
-| إنفاذ قواعد العمل على الخادم (مخزون/ائتمان/فواتير) | ✅ مكتمل | `utils/businessRules.cjs`, `db/sqliteEngine.cjs` |
+| إنفاذ قواعد العمل على الخادم (مخزون/ائتمان/فواتير) | ✅ مكتمل | `utils/businessRules.cjs`, `db/sqliteEngine.cjs`, `db/postgresEngine.cjs` |
+| محرك PostgreSQL + ترحيل من SQLite | ✅ مكتمل | `db/postgresEngine.cjs`, `db/storageEngine.cjs`, `scripts/migrate-sqlite-to-postgres.mjs` |
 | نسخ احتياطي مجدول + خارج الجهاز + بصمة SHA-256 | ✅ مكتمل | `utils/backupScheduler.cjs`, `scripts/backup-now.mjs` |
 | سجل تدقيق خادمي append-only مع تدوير | ✅ مكتمل | `utils/serverAuditLog.cjs`, `server.ts` |
 | مراقبة `/health` و`/metrics` | ✅ مكتمل | `server.ts` |

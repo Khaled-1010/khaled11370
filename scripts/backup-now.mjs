@@ -6,28 +6,24 @@
  * Scheduler, NAS jobs). Reads the same environment variables as the built-in
  * scheduler so both paths stay consistent.
  *
+ *   ERP_DB_BACKEND                 sqlite (default) or postgres
+ *   DATABASE_URL                   postgres connection string (enables postgres)
  *   ERP_DB_PATH                    default: ./data/erp_database.sqlite
- *   ERP_BACKUP_DIR                 default: <db dir>/backups
+ *   ERP_BACKUP_DIR                 default: <data dir>/backups
  *   ERP_BACKUP_RETENTION           default: 30
  *   ERP_BACKUP_REMOTE_DIR          optional mounted/NAS/off-device directory
  */
 
-import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const Database = require('better-sqlite3');
 const { performBackup } = require('../utils/backupScheduler.cjs');
+const { createStorageEngine } = require('../db/storageEngine.cjs');
 
 const dbPath = process.env.ERP_DB_PATH?.trim()
     ? path.resolve(process.env.ERP_DB_PATH.trim())
     : path.resolve(process.cwd(), 'data', 'erp_database.sqlite');
-
-if (!fs.existsSync(dbPath)) {
-    console.error(`[backup] database not found: ${dbPath}`);
-    process.exit(1);
-}
 
 const backupDir = process.env.ERP_BACKUP_DIR?.trim()
     ? path.resolve(process.env.ERP_BACKUP_DIR.trim())
@@ -35,41 +31,35 @@ const backupDir = process.env.ERP_BACKUP_DIR?.trim()
 const retention = Number(process.env.ERP_BACKUP_RETENTION || 30);
 const remoteDir = process.env.ERP_BACKUP_REMOTE_DIR?.trim() || '';
 
-const db = new Database(dbPath, { fileMustExist: true });
-db.pragma('busy_timeout = 10000');
-
-const wrapper = {
-    async backupToPath(dir, fileName) {
-        const destPath = path.join(dir, fileName);
-        await db.backup(destPath);
-        return {
-            ok: true,
-            filePath: destPath,
-            fileName,
-            sizeBytes: fs.statSync(destPath).size,
-        };
-    },
-};
-
+let engine = null;
 let exitCode = 0;
 try {
+    engine = await createStorageEngine({ dbPath });
     const result = await performBackup({
-        db: wrapper,
+        db: engine,
         backupDir,
         retention,
         remoteDir,
+        fileExtension: engine.backupFileExtension,
         logger: (line) => console.log(line),
     });
 
     if (!result) {
         exitCode = 1;
-    } else {
-        // Verify the produced copy before claiming success.
+    } else if (engine.kind === 'sqlite') {
+        // Verify the produced SQLite copy before claiming success.
+        const Database = require('better-sqlite3');
         const verifyDb = new Database(result.filePath, { readonly: true });
         const check = verifyDb.pragma('quick_check', { simple: true });
         verifyDb.close();
         if (String(check).toLowerCase() !== 'ok') {
             console.error(`[backup] integrity check failed for ${result.filePath}: ${check}`);
+            exitCode = 1;
+        }
+    } else {
+        const integrity = await engine.verifyIntegrity();
+        if (!integrity.ok) {
+            console.error(`[backup] integrity check failed: ${integrity.status}`);
             exitCode = 1;
         }
     }
@@ -78,7 +68,7 @@ try {
     exitCode = 1;
 } finally {
     try {
-        db.close();
+        await engine?.close();
     } catch {
         // ignore close errors
     }

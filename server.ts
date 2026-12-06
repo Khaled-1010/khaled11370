@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
-import { createNodeSqliteStorage } from './db/sqliteStorage.ts';
+import { createStorageEngine, type StorageEngine } from './db/storage.ts';
 import type { Permission, Role, User } from './types.ts';
 import {
   DEFAULT_SYSTEM_ROLES,
@@ -70,6 +70,7 @@ const { createBackupScheduler } = require('./utils/backupScheduler.cjs') as {
     intervalHours: number;
     retention: number;
     remoteDir?: string;
+    fileExtension?: '.sqlite' | '.json';
     runOnStart?: boolean;
     logger?: (line: string) => void;
   }) => {
@@ -145,15 +146,10 @@ const DEFAULT_BOOT_USERS: User[] = [
 
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 
-const sqliteDb = createNodeSqliteStorage(nodeDbPath);
-
-const auditLog = createServerAuditLog({
-  filePath: process.env.ERP_AUDIT_LOG_PATH?.trim()
-    ? path.resolve(process.env.ERP_AUDIT_LOG_PATH.trim())
-    : path.join(path.dirname(sqliteDb.dbPath), 'erp_audit.log'),
-  maxBytes: Number(process.env.ERP_AUDIT_LOG_MAX_BYTES || 10 * 1024 * 1024),
-  maxFiles: Number(process.env.ERP_AUDIT_LOG_MAX_FILES || 5),
-});
+let db: StorageEngine;
+let auditLog: {
+  log: (event: string, details?: Record<string, unknown>, context?: Record<string, unknown>) => void;
+} | null = null;
 
 function auditServerEvent(
   event: string,
@@ -161,13 +157,13 @@ function auditServerEvent(
   user?: { id?: string; username?: string },
   details: Record<string, unknown> = {},
 ): void {
-  auditLog.log(event, details, auditContextFromRequest(req, user));
+  auditLog?.log(event, details, auditContextFromRequest(req, user));
 }
 
 let cachedAiClient: { client: GoogleGenAI; apiKey: string } | null = null;
 
-function isAiAnalysisEnabled(): boolean {
-  const stored = sqliteDb.getItem('erp_settings');
+async function isAiAnalysisEnabled(): Promise<boolean> {
+  const stored = await db.getItem('erp_settings');
   if (
     stored.found &&
     stored.value &&
@@ -179,9 +175,9 @@ function isAiAnalysisEnabled(): boolean {
   return true;
 }
 
-function resolveGeminiKeyInfo() {
-  const encryptedKey = sqliteDb.getEncryptedSecret('gemini_api_key');
-  const secretStatus = sqliteDb.getEncryptedSecretStatus('gemini_api_key');
+async function resolveGeminiKeyInfo() {
+  const encryptedKey = await db.getEncryptedSecret('gemini_api_key');
+  const secretStatus = await db.getEncryptedSecretStatus('gemini_api_key');
   return resolveGeminiKeyStatus({
     encryptedKey,
     secretStatus,
@@ -189,8 +185,8 @@ function resolveGeminiKeyInfo() {
   });
 }
 
-function buildAiStatusPayload() {
-  const info = resolveGeminiKeyInfo();
+async function buildAiStatusPayload() {
+  const info = await resolveGeminiKeyInfo();
   return {
     ok: true,
     model: GEMINI_MODEL,
@@ -201,7 +197,7 @@ function buildAiStatusPayload() {
     encryptionMethod: info.encryptionMethod,
     updatedAt: info.updatedAt,
     envConfigured: info.envConfigured,
-    analysisEnabled: isAiAnalysisEnabled(),
+    analysisEnabled: await isAiAnalysisEnabled(),
   };
 }
 
@@ -216,8 +212,8 @@ function createGenAIClientForKey(apiKey: string): GoogleGenAI {
   });
 }
 
-function getGenAIClient(): { client: GoogleGenAI; keySource: 'encrypted-settings' | 'env' } {
-  const info = resolveGeminiKeyInfo();
+async function getGenAIClient(): Promise<{ client: GoogleGenAI; keySource: 'encrypted-settings' | 'env' }> {
+  const info = await resolveGeminiKeyInfo();
   if (!info.apiKey || info.keySource === 'none') {
     const message = info.decryptionFailed
       ? 'تعذر فك تشفير مفتاح Gemini API المحفوظ في البيئة الحالية. يرجى إعادة إدخال المفتاح وحفظه من الإعدادات.'
@@ -233,37 +229,37 @@ function getGenAIClient(): { client: GoogleGenAI; keySource: 'encrypted-settings
   return { client: cachedAiClient.client, keySource: info.keySource };
 }
 
-function getSecurityEpoch(): string {
-  const stored = sqliteDb.getItem('erp_security_epoch');
+async function getSecurityEpoch(): Promise<string> {
+  const stored = await db.getItem('erp_security_epoch');
   return stored.found && typeof stored.value === 'string' && stored.value.trim()
     ? stored.value.trim()
     : '0';
 }
 
-function rotateSecurityEpoch(): string {
+async function rotateSecurityEpoch(): Promise<string> {
   const next = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
-  sqliteDb.setItem('erp_security_epoch', next);
+  await db.setItem('erp_security_epoch', next);
   return next;
 }
 
-function signSessionToken(userId: string): string {
+async function signSessionToken(userId: string): Promise<string> {
   const sessionId = crypto.randomBytes(24).toString('base64url');
   const expiresAt = Date.now() + SESSION_TTL_MS;
   const payload = Buffer.from(
     JSON.stringify({
       uid: userId,
       exp: expiresAt,
-      epoch: getSecurityEpoch(),
+      epoch: await getSecurityEpoch(),
       sid: sessionId,
     }),
     'utf8'
   ).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
-  sqliteDb.createSession(sessionId, userId, expiresAt);
+  await db.createSession(sessionId, userId, expiresAt);
   return `${payload}.${sig}`;
 }
 
-function verifySessionToken(token: string | undefined): { userId: string; sessionId: string } | null {
+async function verifySessionToken(token: string | undefined): Promise<{ userId: string; sessionId: string } | null> {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -287,12 +283,12 @@ function verifySessionToken(token: string | undefined): { userId: string; sessio
       !parsed.sid ||
       !Number.isSafeInteger(parsed.exp) ||
       Date.now() > parsed.exp ||
-      !sqliteDb.isSessionActive(parsed.sid, parsed.uid, parsed.exp)
+      !(await db.isSessionActive(parsed.sid, parsed.uid, parsed.exp))
     ) {
       return null;
     }
     // الرموز القديمة بدون epoch تظل صالحة فقط ما لم تُدوَّر الجلسات بعد استعادة أمنية.
-    const currentEpoch = getSecurityEpoch();
+    const currentEpoch = await getSecurityEpoch();
     if (parsed.epoch !== undefined ? parsed.epoch !== currentEpoch : currentEpoch !== '0') {
       return null;
     }
@@ -446,8 +442,8 @@ function isAccountLocked(user: User | null | undefined): { locked: boolean; lock
   return { locked: true, lockedUntil: user.lockedUntil };
 }
 
-function recordFailedLoginToDb(username: string): void {
-  const users = getDbUsers();
+async function recordFailedLoginToDb(username: string): Promise<void> {
+  const users = await getDbUsers();
   const matched = users.find((u) => (u.username || u.id).trim().toLowerCase() === username.trim().toLowerCase());
   if (!matched) return;
   const attempts = Number(matched.failedLoginAttempts || 0) + 1;
@@ -462,30 +458,19 @@ function recordFailedLoginToDb(username: string): void {
     }
     return u;
   });
-  sqliteDb.setItem('erp_users', updatedUsers);
+  await db.setItem('erp_users', updatedUsers);
 }
 
-function resetFailedLoginAttempts(userId: string): void {
-  const users = getDbUsers();
-  const updatedUsers = users.map((u) => {
-    if (u.id === userId) {
-      return { ...u, failedLoginAttempts: 0, lockedUntil: null };
-    }
-    return u;
-  });
-  sqliteDb.setItem('erp_users', updatedUsers);
-}
-
-function getDbUsers(): User[] {
-  const stored = sqliteDb.getItem('erp_users');
+async function getDbUsers(): Promise<User[]> {
+  const stored = await db.getItem('erp_users');
   if (stored.found && Array.isArray(stored.value) && stored.value.length > 0) {
     return stored.value as User[];
   }
   return DEFAULT_BOOT_USERS;
 }
 
-function getDbRoles(): Role[] {
-  const stored = sqliteDb.getItem('erp_roles');
+async function getDbRoles(): Promise<Role[]> {
+  const stored = await db.getItem('erp_roles');
   if (stored.found && Array.isArray(stored.value) && stored.value.length > 0) {
     return stored.value as Role[];
   }
@@ -496,17 +481,17 @@ interface AuthenticatedRequest extends Request {
   sessionUserId?: string;
 }
 
-function requireStorageSession(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+async function requireStorageSession(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   if (!verifyMutationCsrf(req)) {
     res.status(403).json({ ok: false, error: 'طلب مرفوض لعدم التحقق من المصدر.' });
     return;
   }
-  const verified = verifySessionToken(extractRequestToken(req));
+  const verified = await verifySessionToken(extractRequestToken(req));
   if (!verified) {
     res.status(401).json({ ok: false, error: 'يجب تسجيل الدخول للوصول إلى قاعدة البيانات.' });
     return;
   }
-  const users = getDbUsers();
+  const users = await getDbUsers();
   const active = users.find((u) => u.id === verified.userId && u.isActive !== false);
   if (!active) {
     res.status(401).json({ ok: false, error: 'انتهت صلاحية الجلسة أو تم إيقاف الحساب.' });
@@ -516,16 +501,15 @@ function requireStorageSession(req: AuthenticatedRequest, res: Response, next: N
   next();
 }
 
-function getActiveCallerWithRoles(req: AuthenticatedRequest): { caller: User; roles: Role[] } | null {
-  const users = getDbUsers();
-  const roles = getDbRoles();
+async function getActiveCallerWithRoles(req: AuthenticatedRequest): Promise<{ caller: User; roles: Role[] } | null> {
+  const [users, roles] = await Promise.all([getDbUsers(), getDbRoles()]);
   const caller = users.find((u) => u.id === req.sessionUserId && u.isActive !== false);
   if (!caller) return null;
   return { caller, roles };
 }
 
-function requireAnyPermission(req: AuthenticatedRequest, res: Response, candidates: Permission[]): boolean {
-  const ctx = getActiveCallerWithRoles(req);
+async function requireAnyPermission(req: AuthenticatedRequest, res: Response, candidates: Permission[]): Promise<boolean> {
+  const ctx = await getActiveCallerWithRoles(req);
   if (!ctx || !userHasAnyPermission(ctx.caller, candidates, ctx.roles)) {
     res.status(403).json({ ok: false, error: 'ليست لديك الصلاحية المطلوبة لتنفيذ هذا الإجراء.' });
     return false;
@@ -557,9 +541,9 @@ const STORE_PERMISSIONS: Partial<Record<string, Permission[]>> = {
   erp_read_notifications: ['view_dashboard'],
 };
 
-function preservePasswordHashes(key: string, value: unknown): unknown {
+async function preservePasswordHashes(key: string, value: unknown): Promise<unknown> {
   if (key !== 'erp_users' || !Array.isArray(value)) return value;
-  const stored = sqliteDb.getItem('erp_users');
+  const stored = await db.getItem('erp_users');
   const existing = stored.found && Array.isArray(stored.value) ? (stored.value as User[]) : [];
   return (value as User[]).map((entry) => {
     if (!entry || typeof entry !== 'object') return entry;
@@ -675,13 +659,13 @@ function redactStoreValue(caller: User, roles: Role[], key: string, value: unkno
   });
 }
 
-function mergeScopedStoreValue(caller: User, roles: Role[], key: string, incoming: unknown): unknown {
+async function mergeScopedStoreValue(caller: User, roles: Role[], key: string, incoming: unknown): Promise<unknown> {
   const allowedWarehouseIds = Array.isArray(caller.allowedWarehouseIds) && caller.allowedWarehouseIds.length > 0
     ? new Set(caller.allowedWarehouseIds)
     : null;
   if (!allowedWarehouseIds) {
     if (key === 'erp_items' && Array.isArray(incoming) && !userHasAnyPermission(caller, ['view_item_costs'], roles)) {
-      const current = sqliteDb.getItem('erp_items');
+      const current = await db.getItem('erp_items');
       const existing = current.found && Array.isArray(current.value) ? current.value as Record<string, unknown>[] : [];
       const currentById = new Map(existing.map((item) => [item.id, item]));
       return (incoming as Record<string, unknown>[]).map((item) => {
@@ -694,7 +678,7 @@ function mergeScopedStoreValue(caller: User, roles: Role[], key: string, incomin
     return incoming;
   }
 
-  const stored = sqliteDb.getItem(key);
+  const stored = await db.getItem(key);
   if (
     key === 'erp_stocktaking_drafts' &&
     incoming &&
@@ -783,13 +767,13 @@ function mergeScopedStoreValue(caller: User, roles: Role[], key: string, incomin
   return [...scopedSubmitted, ...preservedOutsideScope.filter((record) => !scopedIds.has(record.id))];
 }
 
-function canAppendAuditLogs(caller: User, value: unknown): boolean {
-  if (!Array.isArray(value) || !userHasAnyPermission(caller, ['view_dashboard'], getDbRoles())) return false;
-  const roles = getDbRoles();
-  if (!userHasAnyPermission(caller, ['manage_users'], roles)) {
+async function canAppendAuditLogs(caller: User, value: unknown, roles?: Role[]): Promise<boolean> {
+  const effectiveRoles = roles ?? await getDbRoles();
+  if (!Array.isArray(value) || !userHasAnyPermission(caller, ['view_dashboard'], effectiveRoles)) return false;
+  if (!userHasAnyPermission(caller, ['manage_users'], effectiveRoles)) {
     return value.every((entry) => entry && typeof entry === 'object' && typeof (entry as { id?: unknown }).id === 'string');
   }
-  const stored = sqliteDb.getItem('erp_audit_logs');
+  const stored = await db.getItem('erp_audit_logs');
   const previous = stored.found && Array.isArray(stored.value) ? stored.value : [];
   for (let added = 1; added <= Math.min(250, value.length); added += 1) {
     const retained = previous.slice(0, Math.max(0, previous.length - added));
@@ -799,9 +783,9 @@ function canAppendAuditLogs(caller: User, value: unknown): boolean {
   return false;
 }
 
-function mergeAuditLogAppend(caller: User, roles: Role[], incoming: unknown): unknown {
+async function mergeAuditLogAppend(caller: User, roles: Role[], incoming: unknown): Promise<unknown> {
   if (!Array.isArray(incoming) || userHasAnyPermission(caller, ['manage_users'], roles)) return incoming;
-  const stored = sqliteDb.getItem('erp_audit_logs');
+  const stored = await db.getItem('erp_audit_logs');
   const previous = stored.found && Array.isArray(stored.value) ? stored.value : [];
   const previousIds = new Set(previous.map((entry) => (entry as { id?: string })?.id).filter(Boolean));
   const appended = incoming.filter((entry) =>
@@ -810,8 +794,8 @@ function mergeAuditLogAppend(caller: User, roles: Role[], incoming: unknown): un
   return [...appended, ...previous].slice(0, 250);
 }
 
-function canCallerMutateStoreKey(caller: User, roles: Role[], key: string, value?: unknown): boolean {
-  if (key === 'erp_audit_logs') return canAppendAuditLogs(caller, value);
+async function canCallerMutateStoreKey(caller: User, roles: Role[], key: string, value?: unknown): Promise<boolean> {
+  if (key === 'erp_audit_logs') return canAppendAuditLogs(caller, value, roles);
   if (isSecuritySensitiveStoreKey(key)) {
     return userHasPermissions(caller, ['manage_users'], roles);
   }
@@ -827,6 +811,16 @@ function canCallerMutateStoreKey(caller: User, roles: Role[], key: string, value
 }
 
 async function startServer() {
+  db = await createStorageEngine({ dbPath: nodeDbPath });
+  auditLog = createServerAuditLog({
+    filePath: process.env.ERP_AUDIT_LOG_PATH?.trim()
+      ? path.resolve(process.env.ERP_AUDIT_LOG_PATH.trim())
+      : path.join(db.dataDir, 'erp_audit.log'),
+    maxBytes: Number(process.env.ERP_AUDIT_LOG_MAX_BYTES || 10 * 1024 * 1024),
+    maxFiles: Number(process.env.ERP_AUDIT_LOG_MAX_FILES || 5),
+  });
+  console.log(`[db] backend=${db.kind} target=${db.dbPath}`);
+
   const app = express();
   if (TRUST_PROXY !== null) {
     app.set('trust proxy', TRUST_PROXY);
@@ -835,20 +829,20 @@ async function startServer() {
 
   let backupScheduler: { stop: () => void; status?: () => { lastSuccessAt: string | null; lastFailureAt: string | null; lastSizeBytes: number } } | null = null;
 
-  app.get('/health', (_req: Request, res: Response) => {
+  app.get('/health', async (_req: Request, res: Response) => {
     // A cheap `SELECT 1` proves the connection is usable, unlike a file-exists
     // check which stays true when the database is corrupt or locked.
-    const dbReady = sqliteDb.ping();
-    const sizeBytes = dbReady && fs.existsSync(sqliteDb.dbPath) ? fs.statSync(sqliteDb.dbPath).size : 0;
-    res.status(dbReady ? 200 : 503).json({
-      ok: dbReady,
-      status: dbReady ? 'ok' : 'database_unavailable',
+    const health = await db.health();
+    res.status(health.ok ? 200 : 503).json({
+      ok: health.ok,
+      status: health.ok ? 'ok' : 'database_unavailable',
+      engine: db.kind,
       uptimeSeconds: Math.round(process.uptime()),
-      db: { sizeBytes, walSizeBytes: fs.existsSync(`${sqliteDb.dbPath}-wal`) ? fs.statSync(`${sqliteDb.dbPath}-wal`).size : 0 },
+      db: { sizeBytes: health.sizeBytes, walSizeBytes: health.walSizeBytes },
     });
   });
 
-  app.get('/metrics', (req: Request, res: Response) => {
+  app.get('/metrics', async (req: Request, res: Response) => {
     const metricsToken = process.env.METRICS_TOKEN?.trim();
     if (metricsToken) {
       const header = req.get('authorization') || '';
@@ -866,8 +860,9 @@ async function startServer() {
     }
 
     const mem = process.memoryUsage();
-    const dbSize = fs.existsSync(sqliteDb.dbPath) ? fs.statSync(sqliteDb.dbPath).size : 0;
-    const walSize = fs.existsSync(`${sqliteDb.dbPath}-wal`) ? fs.statSync(`${sqliteDb.dbPath}-wal`).size : 0;
+    const health = await db.health();
+    const dbSize = health.sizeBytes;
+    const walSize = health.walSizeBytes;
     const backupStatus = backupScheduler?.status?.() ?? null;
     const backupSuccessTs = backupStatus?.lastSuccessAt
       ? Math.floor(new Date(backupStatus.lastSuccessAt).getTime() / 1000)
@@ -883,10 +878,16 @@ async function startServer() {
       '# TYPE erp_memory_rss_bytes gauge',
       `erp_memory_rss_bytes ${mem.rss}`,
       `erp_memory_heap_used_bytes ${mem.heapUsed}`,
-      '# HELP erp_db_size_bytes SQLite database file size.',
+      '# HELP erp_db_size_bytes Database size in bytes.',
       '# TYPE erp_db_size_bytes gauge',
       `erp_db_size_bytes ${dbSize}`,
       `erp_db_wal_size_bytes ${walSize}`,
+      '# HELP erp_db_up Whether the database answered a liveness probe (1 = up).',
+      '# TYPE erp_db_up gauge',
+      `erp_db_up ${health.ok ? 1 : 0}`,
+      '# HELP erp_db_engine Database backend (1 = sqlite, 2 = postgres).',
+      '# TYPE erp_db_engine gauge',
+      `erp_db_engine ${db.kind === 'postgres' ? 2 : 1}`,
       '# HELP erp_backup_last_success_timestamp_seconds Unix time of the last successful backup (0 = never).',
       '# TYPE erp_backup_last_success_timestamp_seconds gauge',
       `erp_backup_last_success_timestamp_seconds ${backupSuccessTs}`,
@@ -901,22 +902,22 @@ async function startServer() {
     res.send(`${lines.join('\n')}\n`);
   });
 
-  app.get('/api/storage/bootstrap', (req: Request, res: Response) => {
-    const verified = verifySessionToken(extractRequestToken(req));
-    const users = getDbUsers();
+  app.get('/api/storage/bootstrap', async (req: Request, res: Response) => {
+    const verified = await verifySessionToken(extractRequestToken(req));
+    const users = await getDbUsers();
     const activeUser = verified ? users.find((u) => u.id === verified.userId && u.isActive !== false) : undefined;
-    const settingsRes = sqliteDb.getItem('erp_settings');
+    const settingsRes = await db.getItem('erp_settings');
     const settingsObj = settingsRes.found && settingsRes.value && typeof settingsRes.value === 'object'
       ? (settingsRes.value as { companyName?: string })
       : {};
-    const stats = sqliteDb.getStats({ skipIntegrity: true });
+    const stats = await db.getStats({ skipIntegrity: true });
 
     if (activeUser) {
-      sqliteDb.revokeSession(verified.sessionId);
-      const refreshedToken = signSessionToken(activeUser.id);
+      await db.revokeSession(verified.sessionId);
+      const refreshedToken = await signSessionToken(activeUser.id);
       setSessionCookie(res, req, refreshedToken);
       const { passwordHash: _omitPasswordHash, ...safeUser } = activeUser;
-      const activeRole = getDbRoles().find((role) => role.id === activeUser.roleId);
+      const activeRole = (await getDbRoles()).find((role) => role.id === activeUser.roleId);
       res.json({
         ok: true,
         authenticated: true,
@@ -942,7 +943,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/setup', (req: Request, res: Response) => {
+  app.post('/api/auth/setup', async (req: Request, res: Response) => {
     if (!verifyMutationCsrf(req)) {
       res.status(403).json({ ok: false, error: 'طلب تهيئة غير مصرح.' });
       return;
@@ -951,7 +952,7 @@ async function startServer() {
       res.status(403).json({ ok: false, error: 'يجب تنفيذ التهيئة الأولية من الجهاز الذي يستضيف الخادم.' });
       return;
     }
-    const users = getDbUsers();
+    const users = await getDbUsers();
     if (users.some((u) => Boolean(u.passwordHash))) {
       res.status(409).json({ ok: false, error: 'تم إكمال إعداد الحساب الأولي مسبقاً.' });
       return;
@@ -1000,18 +1001,20 @@ async function startServer() {
     const updatedUsers = users.some((u) => u.id === configuredUser.id)
       ? users.map((u) => u.id === configuredUser.id ? configuredUser : u)
       : [configuredUser, ...users];
-    sqliteDb.setItem('erp_users', updatedUsers);
-    sqliteDb.setItem('erp_current_user_id', configuredUser.id);
-    sqliteDb.setItem('erp_active_report_user_id', configuredUser.id);
-    sqliteDb.setItem('erp_auth', 'true');
-    const token = signSessionToken(configuredUser.id);
+    await db.setBatch({
+      erp_users: updatedUsers,
+      erp_current_user_id: configuredUser.id,
+      erp_active_report_user_id: configuredUser.id,
+      erp_auth: 'true',
+    });
+    const token = await signSessionToken(configuredUser.id);
     setSessionCookie(res, req, token);
     auditServerEvent('auth.setup', req, configuredUser, { roleId: 'admin' });
     const { passwordHash: _omitPasswordHash, ...safeUser } = configuredUser;
     res.json({ ok: true, token, user: safeUser });
   });
 
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
     if (!verifyMutationCsrf(req)) {
       res.status(403).json({ ok: false, error: 'طلب تسجيل دخول غير مصرح.' });
       return;
@@ -1034,7 +1037,7 @@ async function startServer() {
     }
 
 
-    const users = getDbUsers();
+    const users = await getDbUsers();
     const lockedUser = users.find((u) => (u.username || u.id).trim().toLowerCase() === normalizedInput);
     if (lockedUser) {
       const lockStatus = isAccountLocked(lockedUser);
@@ -1055,7 +1058,7 @@ async function startServer() {
 
     if (!matched) {
       recordFailedLogin(attemptKey);
-      recordFailedLoginToDb(normalizedInput);
+      await recordFailedLoginToDb(normalizedInput);
       auditServerEvent('auth.login.failed', req, { username: normalizedInput }, { reason: 'not_found' });
       res.status(401).json({ ok: false, error: 'اسم المستخدم أو كلمة المرور غير صحيحة.', reasonCode: 'not_found' });
       return;
@@ -1063,7 +1066,7 @@ async function startServer() {
 
     if (matched.isActive === false) {
       recordFailedLogin(attemptKey);
-      recordFailedLoginToDb(normalizedInput);
+      await recordFailedLoginToDb(normalizedInput);
       auditServerEvent('auth.login.failed', req, matched, { reason: 'disabled' });
       res.status(403).json({
         ok: false,
@@ -1076,7 +1079,7 @@ async function startServer() {
     const nowIso = new Date().toISOString();
     if (!matched.passwordHash) {
       recordFailedLogin(attemptKey);
-      recordFailedLoginToDb(normalizedInput);
+      await recordFailedLoginToDb(normalizedInput);
       auditServerEvent('auth.login.failed', req, matched, { reason: 'no_password' });
       res.status(401).json({
         ok: false,
@@ -1087,7 +1090,7 @@ async function startServer() {
     }
     if (!verifyErpPasswordHash(rawPassword, matched.passwordHash)) {
       recordFailedLogin(attemptKey);
-      recordFailedLoginToDb(normalizedInput);
+      await recordFailedLoginToDb(normalizedInput);
       auditServerEvent('auth.login.failed', req, matched, { reason: 'invalid_password' });
       res.status(401).json({
         ok: false,
@@ -1101,22 +1104,22 @@ async function startServer() {
       ? hashErpPassword(rawPassword)
       : undefined;
     loginAttempts.delete(attemptKey);
-    resetFailedLoginAttempts(matched.id);
     const persistedUser: User = {
       ...matched,
       ...(upgradedPasswordHash ? { passwordHash: upgradedPasswordHash } : {}),
+      failedLoginAttempts: 0,
+      lockedUntil: null,
       lastLoginAt: nowIso,
     };
-    {
-      const updatedUsers = users.map((u) => (u.id === matched.id ? persistedUser : u));
-      sqliteDb.setItem('erp_users', updatedUsers);
-    }
+    const updatedUsers = users.map((u) => (u.id === matched.id ? persistedUser : u));
+    await db.setBatch({
+      erp_users: updatedUsers,
+      erp_auth: 'true',
+      erp_current_user_id: matched.id,
+      erp_active_report_user_id: matched.id,
+    });
 
-    sqliteDb.setItem('erp_auth', 'true');
-    sqliteDb.setItem('erp_current_user_id', matched.id);
-    sqliteDb.setItem('erp_active_report_user_id', matched.id);
-
-    const token = signSessionToken(matched.id);
+    const token = await signSessionToken(matched.id);
     setSessionCookie(res, req, token);
     auditServerEvent('auth.login.success', req, matched, {
       passwordUpgraded: Boolean(upgradedPasswordHash),
@@ -1130,9 +1133,8 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/switch-user', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
-    const users = getDbUsers();
-    const roles = getDbRoles();
+  app.post('/api/auth/switch-user', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
+    const [users, roles] = await Promise.all([getDbUsers(), getDbRoles()]);
     const caller = users.find((u) => u.id === req.sessionUserId);
     if (!caller || !userHasPermissions(caller, ['manage_users'], roles)) {
       res.status(403).json({ ok: false, error: 'صلاحيات إدارة المستخدمين مطلوبة لتبديل الجلسة.' });
@@ -1144,36 +1146,38 @@ async function startServer() {
       res.status(404).json({ ok: false, error: 'المستخدم المستهدف غير موجود أو موقوف.' });
       return;
     }
-    const currentSession = verifySessionToken(extractRequestToken(req));
-    if (currentSession) sqliteDb.revokeSession(currentSession.sessionId);
-    const token = signSessionToken(target.id);
+    const currentSession = await verifySessionToken(extractRequestToken(req));
+    if (currentSession) await db.revokeSession(currentSession.sessionId);
+    const token = await signSessionToken(target.id);
     setSessionCookie(res, req, token);
-    sqliteDb.setItem('erp_current_user_id', target.id);
-    sqliteDb.setItem('erp_active_report_user_id', target.id);
+    await db.setBatch({
+      erp_current_user_id: target.id,
+      erp_active_report_user_id: target.id,
+    });
     const actor = users.find((u) => u.id === req.sessionUserId);
     auditServerEvent('auth.switch_user', req, actor, { targetUserId: target.id });
     res.json({ ok: true, token, userId: target.id });
   });
 
-  app.post('/api/auth/logout', (req: Request, res: Response) => {
+  app.post('/api/auth/logout', async (req: Request, res: Response) => {
     if (!verifyMutationCsrf(req)) {
       res.status(403).json({ ok: false });
       return;
     }
-    const session = verifySessionToken(extractRequestToken(req));
-    if (session) sqliteDb.revokeSession(session.sessionId);
+    const session = await verifySessionToken(extractRequestToken(req));
+    if (session) await db.revokeSession(session.sessionId);
     if (session) auditServerEvent('auth.logout', req, { id: session.userId, username: 'unknown' });
     clearSessionCookie(res, req);
     res.json({ ok: true });
   });
 
-  app.get('/api/storage/load', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
-    const ctx = getActiveCallerWithRoles(req);
+  app.get('/api/storage/load', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
+    const ctx = await getActiveCallerWithRoles(req);
     if (!ctx) {
       res.status(401).json({ ok: false, error: 'انتهت صلاحية الجلسة.' });
       return;
     }
-    const loaded = sqliteDb.loadAll();
+    const loaded = await db.loadAll();
     const stores = Object.fromEntries(
       Object.entries(loaded.stores)
         .filter(([key]) => canCallerReadStore(ctx.caller, ctx.roles, key))
@@ -1211,7 +1215,7 @@ async function startServer() {
     return 400;
   };
 
-  app.post('/api/storage/set', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/storage/set', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const { key, value, expectedRevision } = (req.body || {}) as {
         key?: string;
@@ -1226,15 +1230,15 @@ async function startServer() {
         res.status(428).json({ ok: false, error: 'إصدار البيانات مطلوب لحماية التعديلات المتزامنة.' });
         return;
       }
-      const ctx = getActiveCallerWithRoles(req);
-      if (!ctx || !canCallerMutateStoreKey(ctx.caller, ctx.roles, key, value)) {
+      const ctx = await getActiveCallerWithRoles(req);
+      if (!ctx || !(await canCallerMutateStoreKey(ctx.caller, ctx.roles, key, value))) {
         res.status(403).json({ ok: false, error: 'ليست لديك الصلاحية لتعديل هذا القسم من قاعدة البيانات.' });
         return;
       }
       const safeValue = key === 'erp_audit_logs'
-        ? mergeAuditLogAppend(ctx.caller, ctx.roles, value)
-        : preservePasswordHashes(key, mergeScopedStoreValue(ctx.caller, ctx.roles, key, value));
-      const result = sqliteDb.setBatch(
+        ? await mergeAuditLogAppend(ctx.caller, ctx.roles, value)
+        : await preservePasswordHashes(key, await mergeScopedStoreValue(ctx.caller, ctx.roles, key, value));
+      const result = await db.setBatch(
         { [key]: safeValue },
         { [key]: expectedRevision as number }
       );
@@ -1242,7 +1246,8 @@ async function startServer() {
       res.json(result);
     } catch (err: unknown) {
       const error = err as { code?: string; message?: string; details?: unknown };
-      auditServerEvent('storage.set_rejected', req, getActiveCallerWithRoles(req)?.caller, {
+      const rejectCtx = await getActiveCallerWithRoles(req).catch(() => null);
+      auditServerEvent('storage.set_rejected', req, rejectCtx?.caller, {
         code: error.code || 'unknown',
         key: typeof req.body?.key === 'string' ? req.body.key : undefined,
       });
@@ -1255,7 +1260,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/storage/batch', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/storage/batch', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const { entries, expectedRevisions } = (req.body || {}) as {
         entries?: Record<string, unknown>;
@@ -1269,33 +1274,34 @@ async function startServer() {
         res.status(428).json({ ok: false, error: 'إصدارات البيانات مطلوبة لحماية التعديلات المتزامنة.' });
         return;
       }
-      const ctx = getActiveCallerWithRoles(req);
+      const ctx = await getActiveCallerWithRoles(req);
       if (!ctx) {
         res.status(401).json({ ok: false, error: 'انتهت صلاحية الجلسة.' });
         return;
       }
       for (const [key, value] of Object.entries(entries)) {
-        if (!canCallerMutateStoreKey(ctx.caller, ctx.roles, key, value)) {
+        if (!(await canCallerMutateStoreKey(ctx.caller, ctx.roles, key, value))) {
           res.status(403).json({ ok: false, error: `ليست لديك الصلاحية لتعديل القسم (${key}).` });
           return;
         }
       }
       const safeEntries = { ...entries };
       if (Object.prototype.hasOwnProperty.call(safeEntries, 'erp_audit_logs')) {
-        safeEntries.erp_audit_logs = mergeAuditLogAppend(ctx.caller, ctx.roles, safeEntries.erp_audit_logs);
+        safeEntries.erp_audit_logs = await mergeAuditLogAppend(ctx.caller, ctx.roles, safeEntries.erp_audit_logs);
       }
       for (const key of Object.keys(safeEntries)) {
-        safeEntries[key] = preservePasswordHashes(
+        safeEntries[key] = await preservePasswordHashes(
           key,
-          mergeScopedStoreValue(ctx.caller, ctx.roles, key, safeEntries[key])
+          await mergeScopedStoreValue(ctx.caller, ctx.roles, key, safeEntries[key])
         );
       }
-      const result = sqliteDb.setBatch(safeEntries, expectedRevisions);
+      const result = await db.setBatch(safeEntries, expectedRevisions);
       auditServerEvent('storage.batch', req, ctx.caller, { keys: Object.keys(safeEntries) });
       res.json(result);
     } catch (err: unknown) {
       const error = err as { code?: string; message?: string; details?: unknown };
-      auditServerEvent('storage.batch_rejected', req, getActiveCallerWithRoles(req)?.caller, {
+      const rejectCtx = await getActiveCallerWithRoles(req).catch(() => null);
+      auditServerEvent('storage.batch_rejected', req, rejectCtx?.caller, {
         code: error.code || 'unknown',
         keys: req.body?.entries && typeof req.body.entries === 'object' ? Object.keys(req.body.entries) : [],
       });
@@ -1308,7 +1314,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/storage/remove', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/storage/remove', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const { key, expectedRevision } = (req.body || {}) as { key?: string; expectedRevision?: number };
       if (!key || typeof key !== 'string') {
@@ -1319,8 +1325,8 @@ async function startServer() {
         res.status(428).json({ ok: false, error: 'إصدار البيانات مطلوب لحماية التعديلات المتزامنة.' });
         return;
       }
-      const ctx = getActiveCallerWithRoles(req);
-      if (!ctx || key === 'erp_audit_logs' || !canCallerMutateStoreKey(ctx.caller, ctx.roles, key)) {
+      const ctx = await getActiveCallerWithRoles(req);
+      if (!ctx || key === 'erp_audit_logs' || !(await canCallerMutateStoreKey(ctx.caller, ctx.roles, key))) {
         res.status(403).json({ ok: false, error: 'ليست لديك الصلاحية لحذف هذا القسم من قاعدة البيانات.' });
         return;
       }
@@ -1332,12 +1338,13 @@ async function startServer() {
         res.status(403).json({ ok: false, error: 'لا يمكن حذف قسم كامل عند تقييد الحساب بمستودعات محددة.' });
         return;
       }
-      const removeResult = sqliteDb.removeItem(key, expectedRevision);
+      const removeResult = await db.removeItem(key, expectedRevision);
       auditServerEvent('storage.remove', req, ctx.caller, { key });
       res.json(removeResult);
     } catch (err: unknown) {
       const error = err as { code?: string; message?: string; details?: unknown };
-      auditServerEvent('storage.remove_rejected', req, getActiveCallerWithRoles(req)?.caller, {
+      const rejectCtx = await getActiveCallerWithRoles(req).catch(() => null);
+      auditServerEvent('storage.remove_rejected', req, rejectCtx?.caller, {
         code: error.code || 'unknown',
         key: typeof req.body?.key === 'string' ? req.body.key : undefined,
       });
@@ -1350,12 +1357,12 @@ async function startServer() {
     }
   });
 
-  app.post('/api/storage/migrate', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
-    if (!requireAnyPermission(req, res, ['manage_backup', 'manage_users'])) return;
+  app.post('/api/storage/migrate', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
+    if (!(await requireAnyPermission(req, res, ['manage_backup', 'manage_users']))) return;
     try {
       const { entries } = (req.body || {}) as { entries?: Record<string, unknown> };
-      const result = sqliteDb.migrateFromLegacy(entries || {});
-      const migrateCtx = getActiveCallerWithRoles(req);
+      const result = await db.migrateFromLegacy(entries || {});
+      const migrateCtx = await getActiveCallerWithRoles(req);
       auditServerEvent('storage.migrate', req, migrateCtx?.caller, {
         importedCount: result.importedCount,
         keys: Object.keys(entries || {}),
@@ -1367,18 +1374,18 @@ async function startServer() {
     }
   });
 
-  app.get('/api/storage/stats', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
-    if (!requireAnyPermission(req, res, ['manage_backup', 'manage_settings'])) return;
-    res.json(sqliteDb.getStats());
+  app.get('/api/storage/stats', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
+    if (!(await requireAnyPermission(req, res, ['manage_backup', 'manage_settings']))) return;
+    res.json(await db.getStats());
   });
 
-  app.post('/api/storage/verify', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
-    if (!requireAnyPermission(req, res, ['manage_backup', 'manage_settings'])) return;
-    res.json(sqliteDb.verifyIntegrity());
+  app.post('/api/storage/verify', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
+    if (!(await requireAnyPermission(req, res, ['manage_backup', 'manage_settings']))) return;
+    res.json(await db.verifyIntegrity());
   });
 
   app.get('/api/storage/export-db', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
-    const ctx = getActiveCallerWithRoles(req);
+    const ctx = await getActiveCallerWithRoles(req);
     if (
       !ctx ||
       !userCanExportBackup(ctx.caller, ctx.roles) ||
@@ -1388,9 +1395,9 @@ async function startServer() {
       return;
     }
     try {
-      const exportDir = path.resolve(path.dirname(sqliteDb.dbPath), 'exports');
-      const exportName = `erp_backup_${Date.now()}.sqlite`;
-      const backupRes = await sqliteDb.backupToPath(exportDir, exportName);
+      const exportDir = path.resolve(db.dataDir, 'exports');
+      const exportName = `erp_backup_${Date.now()}${db.backupFileExtension}`;
+      const backupRes = await db.backupToPath(exportDir, exportName);
       auditServerEvent('backup.export', req, ctx.caller, { fileName: backupRes.fileName, sizeBytes: backupRes.sizeBytes });
       res.download(backupRes.filePath, backupRes.fileName, () => {
         try {
@@ -1407,13 +1414,13 @@ async function startServer() {
     }
   });
 
-  app.get('/api/settings/ai-config', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
-    if (!requireAnyPermission(req, res, ['manage_settings', 'view_reports'])) return;
-    res.json(buildAiStatusPayload());
+  app.get('/api/settings/ai-config', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
+    if (!(await requireAnyPermission(req, res, ['manage_settings', 'view_reports']))) return;
+    res.json(await buildAiStatusPayload());
   });
 
-  app.post('/api/settings/ai-key', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
-    if (!requireAnyPermission(req, res, ['manage_settings'])) return;
+  app.post('/api/settings/ai-key', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
+    if (!(await requireAnyPermission(req, res, ['manage_settings']))) return;
     try {
       const { apiKey } = (req.body || {}) as { apiKey?: string };
       const validation = validateGeminiApiKeyFormat(apiKey);
@@ -1421,28 +1428,28 @@ async function startServer() {
         res.status(400).json({ ok: false, error: validation.error });
         return;
       }
-      sqliteDb.setEncryptedSecret('gemini_api_key', validation.apiKey);
+      await db.setEncryptedSecret('gemini_api_key', validation.apiKey);
       cachedAiClient = null;
-      const aiCtx = getActiveCallerWithRoles(req);
+      const aiCtx = await getActiveCallerWithRoles(req);
       auditServerEvent('settings.ai_key.set', req, aiCtx?.caller);
-      res.json(buildAiStatusPayload());
+      res.json(await buildAiStatusPayload());
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'تعذر تشفير وحفظ مفتاح API.';
       res.status(400).json({ ok: false, error: msg });
     }
   });
 
-  app.delete('/api/settings/ai-key', requireStorageSession, (req: AuthenticatedRequest, res: Response) => {
-    if (!requireAnyPermission(req, res, ['manage_settings'])) return;
-    sqliteDb.deleteEncryptedSecret('gemini_api_key');
+  app.delete('/api/settings/ai-key', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
+    if (!(await requireAnyPermission(req, res, ['manage_settings']))) return;
+    await db.deleteEncryptedSecret('gemini_api_key');
     cachedAiClient = null;
-    const aiCtx = getActiveCallerWithRoles(req);
+    const aiCtx = await getActiveCallerWithRoles(req);
     auditServerEvent('settings.ai_key.delete', req, aiCtx?.caller);
-    res.json(buildAiStatusPayload());
+    res.json(await buildAiStatusPayload());
   });
 
   app.post('/api/gemini/test', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
-    if (!requireAnyPermission(req, res, ['manage_settings'])) return;
+    if (!(await requireAnyPermission(req, res, ['manage_settings']))) return;
     try {
       const { apiKey } = (req.body || {}) as { apiKey?: string };
       let client: GoogleGenAI;
@@ -1457,7 +1464,7 @@ async function startServer() {
         client = createGenAIClientForKey(validation.apiKey);
         keySource = 'unsaved-input';
       } else {
-        const resolved = getGenAIClient();
+        const resolved = await getGenAIClient();
         client = resolved.client;
         keySource = resolved.keySource;
       }
@@ -1482,8 +1489,8 @@ async function startServer() {
   });
 
   app.post('/api/gemini/generate', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
-    if (!requireAnyPermission(req, res, ['view_reports', 'manage_settings'])) return;
-    if (!isAiAnalysisEnabled()) {
+    if (!(await requireAnyPermission(req, res, ['view_reports', 'manage_settings']))) return;
+    if (!(await isAiAnalysisEnabled())) {
       res.status(403).json({ error: 'تم تعطيل التحليل الذكي من إعدادات النظام (الإعدادات > الذكاء الاصطناعي).' });
       return;
     }
@@ -1498,7 +1505,7 @@ async function startServer() {
         return;
       }
 
-      const { client: ai } = getGenAIClient();
+      const { client: ai } = await getGenAIClient();
       const model = GEMINI_MODEL;
 
       if (stream) {
@@ -1542,7 +1549,7 @@ async function startServer() {
   });
 
   app.post('/api/alerts/reorder-email', requireStorageSession, async (req: AuthenticatedRequest, res: Response) => {
-    if (!requireAnyPermission(req, res, ['manage_settings', 'view_dashboard', 'manage_items', 'manage_transactions', 'perform_stocktaking', 'manage_sales', 'manage_purchases'])) return;
+    if (!(await requireAnyPermission(req, res, ['manage_settings', 'view_dashboard', 'manage_items', 'manage_transactions', 'perform_stocktaking', 'manage_sales', 'manage_purchases']))) return;
     try {
       const result = await sendOrPreviewReorderEmail(req.body);
       res.json(result);
@@ -1618,15 +1625,16 @@ async function startServer() {
     const retention = Number(process.env.ERP_BACKUP_RETENTION || 30);
     const backupDir = process.env.ERP_BACKUP_DIR?.trim()
       ? path.resolve(process.env.ERP_BACKUP_DIR.trim())
-      : path.join(path.dirname(sqliteDb.dbPath), 'backups');
+      : path.join(db.dataDir, 'backups');
     const remoteDir = process.env.ERP_BACKUP_REMOTE_DIR?.trim() || undefined;
     try {
       backupScheduler = createBackupScheduler({
-        db: sqliteDb,
+        db: db,
         backupDir,
         intervalHours: Number.isFinite(intervalHours) && intervalHours > 0 ? intervalHours : 24,
         retention: Number.isSafeInteger(retention) && retention > 0 ? retention : 30,
         remoteDir,
+        fileExtension: db.backupFileExtension,
         runOnStart: process.env.ERP_BACKUP_RUN_ON_START !== 'false',
         logger: (line) => {
           console.log(line);
@@ -1661,9 +1669,15 @@ async function startServer() {
 
   const shutdown = () => {
     backupScheduler?.stop();
-    sqliteDb.checkpointAndClose();
-    server.close(() => process.exit(0));
-    server.closeAllConnections?.();
+    Promise.resolve()
+      .then(() => db.close())
+      .catch((error) => {
+        console.error(`[db] close failed: ${error instanceof Error ? error.message : error}`);
+      })
+      .finally(() => {
+        server.close(() => process.exit(0));
+        server.closeAllConnections?.();
+      });
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

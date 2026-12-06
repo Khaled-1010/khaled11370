@@ -4,7 +4,7 @@
 # ============================================================================
 
 services:
-  # --- تطبيق ERP (خادم Express + SQLite) ---
+  # --- تطبيق ERP (خادم Express + PostgreSQL افتراضيًا، وSQLite كاحتياط) ---
   app:
     build:
       context: .
@@ -18,6 +18,11 @@ services:
     environment:
       - NODE_ENV=production
       - SESSION_SECRET=${SESSION_SECRET:?Set SESSION_SECRET in .env.production}
+      # PostgreSQL is the production database. The SQLite path is only used if
+      # you explicitly switch ERP_DB_BACKEND=sqlite (kept for fallback/rollback).
+      - ERP_DB_BACKEND=${ERP_DB_BACKEND:-postgres}
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-erp}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.production}@postgres:5432/${POSTGRES_DB:-erp}
+      - DATABASE_SSL=false
       - ERP_DB_PATH=/data/erp_database.sqlite
       - HOST=0.0.0.0
       - PORT=3000
@@ -37,6 +42,9 @@ services:
       # Off-device backup destination: point ERP_BACKUP_REMOTE_PATH at a NAS
       # share, external disk or cloud-synced folder on the host.
       - ${ERP_BACKUP_REMOTE_PATH:-./backups/remote}:/backups/remote
+    depends_on:
+      postgres:
+        condition: service_healthy
     networks:
       - erp_network
     read_only: true
@@ -65,6 +73,56 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+
+  # --- PostgreSQL قاعدة البيانات الإنتاجية ---
+  postgres:
+    image: postgres:17.12-alpine
+    container_name: erp-postgres
+    init: true
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-erp}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.production}
+      - POSTGRES_DB=${POSTGRES_DB:-erp}
+      - PGDATA=/var/lib/postgresql/data/pgdata
+    volumes:
+      - erp_pgdata:/var/lib/postgresql/data
+    networks:
+      - erp_network
+    # Not published on the host: only the app container can reach it.
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/postgresql
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2g
+        reservations:
+          memory: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-erp} -d ${POSTGRES_DB:-erp}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
 
   # --- Nginx كتطبيق عكسي مع HTTPS ---
   nginx:
@@ -134,6 +192,8 @@ volumes:
   erp_data:
     driver: local
   erp_exports:
+    driver: local
+  erp_pgdata:
     driver: local
 
 # الشبكة الداخلية

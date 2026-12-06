@@ -28,6 +28,7 @@ COPY --from=build --chown=node:node /app/utils ./utils
 COPY --from=build --chown=node:node /app/dist ./dist
 COPY --from=build --chown=node:node /app/scripts/docker-setup-admin.mjs ./scripts/docker-setup-admin.mjs
 COPY --from=build --chown=node:node /app/scripts/backup-now.mjs ./scripts/backup-now.mjs
+COPY --from=build --chown=node:node /app/scripts/migrate-sqlite-to-postgres.mjs ./scripts/migrate-sqlite-to-postgres.mjs
 
 RUN mkdir -p /data && chown node:node /data
 USER node

@@ -111,6 +111,13 @@ if ($Mode -eq "docker") {
     if ($sessionSecret.Length -lt 32 -or $sessionSecret.StartsWith("replace_with_")) {
         throw "SESSION_SECRET must be a non-placeholder value of at least 32 characters."
     }
+    $dbBackend = Get-EnvValue $envFile "ERP_DB_BACKEND"
+    if ($dbBackend -ne "sqlite" -and $dbBackend -ne "sqlite3") {
+        $postgresPassword = Get-EnvValue $envFile "POSTGRES_PASSWORD"
+        if ($postgresPassword.Length -lt 16 -or $postgresPassword.StartsWith("replace_with_")) {
+            throw "POSTGRES_PASSWORD must be a non-placeholder value of at least 16 characters (or set ERP_DB_BACKEND=sqlite to use SQLite)."
+        }
+    }
     if ($Domain -notmatch '^[A-Za-z0-9.-]+$' -or $Domain.Contains("..") -or $Domain -match '\.example\.com$') {
         throw "Set a real ERP_DOMAIN in .env.production or pass -Domain."
     }

@@ -1,6 +1,6 @@
 # نظام إدارة المخازن والمحاسبة
 
-تطبيق إدارة مخازن ومحاسبة يعمل كواجهة ويب أو كتطبيق سطح مكتب Electron، مع قاعدة بيانات SQLite محلية.
+تطبيق إدارة مخازن ومحاسبة يعمل كواجهة ويب أو كتطبيق سطح مكتب Electron. يستخدم SQLite افتراضيًا لتطبيق سطح المكتب والتشغيل المحلي، ويدعم PostgreSQL كقاعدة بيانات إنتاجية عبر `DATABASE_URL` مع نفس واجهة التخزين والتحقق المحاسبي.
 
 ## المتطلبات والتشغيل
 
@@ -42,9 +42,31 @@ docker compose exec app node scripts/docker-setup-admin.mjs
 
 تُحفظ قاعدة البيانات ومفتاح تشفير الإعدادات في Docker named volume باسم `erp_data`، وتبقى بعد `docker compose down` أو إعادة بناء الصورة. **لا تستخدم `docker compose down -v`** إلا إذا كنت تقصد حذف بيانات النظام نهائيًا. الـ volume ليس نسخة احتياطية؛ صدّر النسخ الاحتياطية من واجهة النظام واحفظها خارج جهاز الخادم. حدّث الصورة باستخدام `docker compose up --build -d`، وتحقق من الصحة عبر `docker compose ps`.
 
+> **PostgreSQL في Docker:** `compose.yaml` يشغّل خدمة `postgres` (PostgreSQL 17) تلقائيًا، وتُخزن بياناتها في volume `erp_pgdata`. كلمة المرور تُقرأ من `POSTGRES_PASSWORD` في `.env` (يولّدها `scripts/init-docker-env.ps1`). يمكن الرجوع إلى SQLite مؤقتًا بتعيين `ERP_DB_BACKEND=sqlite`. راجع القسم التالي قبل ترحيل بيانات قائمة.
+
+### الترقية من SQLite إلى PostgreSQL
+
+المحرّكان يشتركان في نفس مفاتيح التخزين والتحقق من القيود المحاسبية وقواعد العمل، لذا الترقية نسخ منطقي كامل:
+
+1. أوقف الكتابة على النظام وخذ نسخة احتياطية من SQLite (واجهة النسخ أو `npm run backup:now`).
+2. جهّز PostgreSQL وخزّن نفس `SETTINGS_ENCRYPTION_KEY` أو ملف `.erp_secrets.key` المستخدم سابقًا؛ بدونه لا يمكن فك تشفير مفتاح Gemini بعد الترحيل.
+3. راجع ما سيُنقل دون كتابة:
+   ```powershell
+   $env:DATABASE_URL = 'postgresql://erp:password@localhost:5432/erp'
+   node scripts/migrate-sqlite-to-postgres.mjs --source .\data\erp_database.sqlite --dry-run
+   ```
+4. نفّذ الترحيل. يرفض السكربت قاعدة هدف غير فارغة إلا مع `--force` (بعد أخذ نسخة):
+   ```powershell
+   node scripts/migrate-sqlite-to-postgres.mjs --source .\data\erp_database.sqlite
+   ```
+5. شغّل الخادم بـ`ERP_DB_BACKEND=postgres` و`DATABASE_URL`؛ سيُنشئ الجداول تلقائيًا، ويُنشئ نسخًا احتياطية بصيغة JSON (`.json`) بدل ملف SQLite. تحقق من `GET /health` و`GET /api/storage/stats` ومن رصيد المخزون والقيود.
+6. للرجوع: أوقف الخادم، وأعد `ERP_DB_BACKEND=sqlite` مع ملف SQLite السابق. لا تعمل النسختان في وقت واحد على نفس البيانات.
+
+جلسات الدخول لا تُنقل؛ سجّل الدخول من جديد بعد الترقية. في `docker-compose.prod.yml` يُبنى `DATABASE_URL` تلقائيًا من `POSTGRES_USER` و`POSTGRES_PASSWORD` و`POSTGRES_DB`، ولا يُنشر منفذ PostgreSQL على المضيف.
+
 ### النسخ الاحتياطي المجدول والمراقبة
 
-- الخادم ينشئ نسخة احتياطية متسقة كل 24 ساعة افتراضيًا (`ERP_BACKUP_ENABLED`, `ERP_BACKUP_INTERVAL_HOURS`, `ERP_BACKUP_RETENTION`) مع بصمة SHA-256، ويحتفظ بآخر 30 نسخة.
+- الخادم ينشئ نسخة احتياطية متسقة كل 24 ساعة افتراضيًا (`ERP_BACKUP_ENABLED`, `ERP_BACKUP_INTERVAL_HOURS`, `ERP_BACKUP_RETENTION`) مع بصمة SHA-256، ويحتفظ بآخر 30 نسخة. الصيغة هي ملف SQLite ثنائي مع SQLite، وملف JSON منطقي (يشمل الأسرار المشفرة) مع PostgreSQL.
 - اضبط `ERP_BACKUP_REMOTE_DIR` (أو `ERP_BACKUP_REMOTE_PATH` في Docker) إلى NAS أو قرص خارجي أو مجلد سحابي؛ النسخة على نفس قرص الخادم لا تحمي من تعطل القرص.
 - لنسخة فورية أو جدولة خارجية عبر cron أو Task Scheduler: `npm run backup:now`.
 - `GET /health` يعيد 200 فقط إذا كانت قاعدة البيانات قابلة للاستعلام، و`GET /metrics` يعرض مقاييس Prometheus محمية بـ`METRICS_TOKEN`.
@@ -60,10 +82,10 @@ docker compose exec app node scripts/docker-setup-admin.mjs
 
 ### إصدار نسخة جديدة
 
-1. حدّث `version` في `package.json` (مثلًا من `1.0.17` إلى `1.0.18`) مع تضمين التغييرات في commit.
+1. حدّث `version` في `package.json` (مثلًا من `1.0.18` إلى `1.1.0`) مع تضمين التغييرات في commit.
 2. أنشئ الوسم المطابق وادفعه مع الفرع:
    ```powershell
-   git tag v1.0.18
+   git tag v1.1.0
    git push origin main --tags
    ```
 3. يتحقق الـ workflow من تطابق الوسم مع `version`، ثم يشغّل الاختبارات وفحص TypeScript، وينشئ **مسودة إصدار واحدة**، ويبني مثبت NSIS دون نشر تلقائي، ثم يرفع المثبت و`.blockmap` و`latest.yml` و`SHA256SUMS.txt` إلى المسودة نفسها، ويتحقق من وجودها جميعًا قبل نشر الإصدار. هذا الترتيب ضروري لأن GitHub قد يفعّل الإصدارات غير القابلة للتعديل، ولأن نشر electron-builder التلقائي قد ينشئ مسودتين منفصلتين ويفقد `.blockmap`.

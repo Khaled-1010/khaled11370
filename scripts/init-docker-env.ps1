@@ -15,6 +15,7 @@ try {
 }
 
 $sessionSecret = -join ($randomBytes | ForEach-Object { $_.ToString('x2') })
-$contents = "SESSION_SECRET=$sessionSecret`r`nERP_PORT=3000`r`n"
+$postgresPassword = -join ($randomBytes | ForEach-Object { $_.ToString('x2') })
+$contents = "SESSION_SECRET=$sessionSecret`r`nPOSTGRES_PASSWORD=$postgresPassword`r`nERP_PORT=3000`r`n"
 [System.IO.File]::WriteAllText($envPath, $contents, [System.Text.Encoding]::ASCII)
-Write-Output 'Created .env with a fresh session secret. Keep this file private and preserve it across restarts.'
+Write-Output 'Created .env with a fresh session secret and PostgreSQL password. Keep this file private and preserve it across restarts.'

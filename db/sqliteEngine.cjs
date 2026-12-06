@@ -7,50 +7,13 @@ const Database = require('better-sqlite3');
 const { validateJournalEntries } = require('../utils/ledgerValidation.cjs');
 const { BUSINESS_KEYS, validateBusinessState } = require('../utils/businessRules.cjs');
 const { maskGeminiApiKey, validateGeminiApiKeyFormat } = require('../utils/aiKeyHelpers.cjs');
-
-const ALLOWED_SECRET_NAMES = new Set(['gemini_api_key']);
-
-const ALLOWED_EXACT_KEYS = new Set([
-    'erp_auth',
-    'erp_warehouses',
-    'erp_items',
-    'erp_transactions',
-    'erp_suppliers',
-    'erp_customers',
-    'erp_purchase_invoices',
-    'erp_sales_invoices',
-    'erp_accounts',
-    'erp_journal_entries',
-    'erp_vouchers',
-    'erp_users',
-    'erp_roles',
-    'erp_current_user_id',
-    'erp_active_report_user_id',
-    'erp_settings',
-    'erp_printer_profiles',
-    'erp_printed_documents',
-    'erp_audit_logs',
-    'erp_stocktaking_drafts',
-    'erp_backup_snapshots',
-    'erp_last_backup_at',
-    'erp_email_alert_sent_log',
-    'erp_read_notifications',
-    'erp_security_epoch',
-]);
-
-const REPORT_PREFS_KEY_REGEX = /^erp_report_prefs_[a-zA-Z0-9_-]{1,64}$/;
-const MAX_PAYLOAD_BYTES = 25 * 1024 * 1024; // 25 MB safety cap per store entry
-
-function isAllowedStoreKey(key) {
-    if (typeof key !== 'string') return false;
-    return ALLOWED_EXACT_KEYS.has(key) || REPORT_PREFS_KEY_REGEX.test(key);
-}
-
-function computeRecordCount(value) {
-    if (Array.isArray(value)) return value.length;
-    if (value && typeof value === 'object') return Object.keys(value).length;
-    return value === null || value === undefined ? 0 : 1;
-}
+const {
+    ALLOWED_EXACT_KEYS,
+    ALLOWED_SECRET_NAMES,
+    MAX_PAYLOAD_BYTES,
+    computeRecordCount,
+    isAllowedStoreKey,
+} = require('./storeKeys.cjs');
 
 function safeFileSize(filePath) {
     try {
