@@ -1,7 +1,7 @@
 {
   "name": "erp-warehouse-system",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "نظام متكامل لإدارة المخازن والمحاسبة المالية",
   "author": "ERP Warehouse Accounting",
   "repository": {

@@ -8,8 +8,55 @@ const { autoUpdater } = require('electron-updater');
 const { fileURLToPath } = require('node:url');
 const { GoogleGenAI } = require('@google/genai');
 const { createStorageEngine } = require('../db/storageEngine.cjs');
-const { loadEnvFile } = require('../utils/envLoader.cjs');
-loadEnvFile({ cwd: path.join(__dirname, '..') });
+const { parseEnvContent } = require('../utils/envLoader.cjs');
+
+function loadDesktopEnv() {
+    const explicit = typeof process.env.ERP_ENV_FILE === 'string' ? process.env.ERP_ENV_FILE.trim() : '';
+    const candidates = [];
+    if (explicit) candidates.push(explicit);
+
+    // Packaged/portable installs: allow placing .env next to the executable.
+    if (process.env.PORTABLE_EXECUTABLE_DIR) {
+        candidates.push(path.join(process.env.PORTABLE_EXECUTABLE_DIR, '.env'));
+    }
+    try {
+        const exeDir = path.dirname(process.execPath || '');
+        if (exeDir) candidates.push(path.join(exeDir, '.env'));
+    } catch { /* ignore */ }
+
+    // Per-user config location (works for installed NSIS builds).
+    let userDataDir = '';
+    try {
+        userDataDir = app.getPath('userData');
+        if (userDataDir) candidates.push(path.join(userDataDir, '.env'));
+    } catch { /* ignore */ }
+
+    // Development / source checkout.
+    candidates.push(path.join(__dirname, '..', '.env'));
+    candidates.push(path.join(__dirname, '..', '.env.local'));
+
+    const loaded = [];
+    const seen = new Set();
+    for (const filePath of candidates) {
+        if (!filePath) continue;
+        const resolved = path.resolve(filePath);
+        if (seen.has(resolved) || !fs.existsSync(resolved)) continue;
+        seen.add(resolved);
+        try {
+            const content = fs.readFileSync(resolved, 'utf8');
+            const entries = parseEnvContent(content);
+            for (const [key, value] of Object.entries(entries)) {
+                // Existing process env wins; file fills missing values only.
+                if (Object.prototype.hasOwnProperty.call(process.env, key)) continue;
+                process.env[key] = value;
+            }
+            loaded.push(resolved);
+        } catch { /* ignore malformed env file */ }
+    }
+    return { loaded, userDataDir };
+}
+
+const desktopEnvLoad = loadDesktopEnv();
 const { sendOrPreviewReorderEmail } = require('../utils/reorderEmailService.cjs');
 const {
     formatGeminiErrorMessage,
@@ -1193,6 +1240,8 @@ if (!hasSingleInstanceLock) {
 
     app.whenReady().then(async () => {
         try {
+            // Re-scan once more now that Electron can resolve userData reliably.
+            loadDesktopEnv();
             await initializeDbEngine();
             await restoreRememberedSession();
             registerSecureIpcHandlers();
@@ -1207,9 +1256,13 @@ if (!hasSingleInstanceLock) {
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             console.error('[startup] Failed to initialize the storage engine:', error);
+            const userDataDir = desktopEnvLoad.userDataDir || (() => { try { return app.getPath('userData'); } catch { return ''; } })();
+            const envHint = userDataDir
+                ? `\n\nضع ملف .env في أحد هذه المسارات ثم أعد تشغيل البرنامج:\n- ${path.join(userDataDir, '.env')}\n- ${path.join(path.dirname(process.execPath || ''), '.env')} (بجوار ملف البرنامج)\n\nأقل القيم المطلوبة:\nDATABASE_URL=postgresql://user:password@HOST:5432/erp\n(أو POSTGRES_HOST / POSTGRES_PORT / POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD)\nSESSION_SECRET=<قيمة عشوائية بطول 32 بايت على الأقل>\n\nأو عيّن متغير البيئة ERP_ENV_FILE بمسار ملف .env ثم شغّل البرنامج.`
+                : '';
             dialog.showErrorBox(
                 'تعذر بدء النظام',
-                `تعذر تهيئة PostgreSQL. تحقق من DATABASE_URL أو إعدادات POSTGRES_* واتصال الخادم.\n\n${message}`
+                `تعذر تهيئة PostgreSQL. تحقق من DATABASE_URL أو إعدادات POSTGRES_* واتصال الخادم.${envHint}\n\nالتفاصيل: ${message}`
             );
             app.quit();
         }
