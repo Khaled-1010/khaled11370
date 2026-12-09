@@ -19,6 +19,11 @@ import {
 } from './utils/rbac.ts';
 
 const require = createRequire(import.meta.url);
+const { loadEnvFile } = require('./utils/envLoader.cjs') as {
+  loadEnvFile: (options?: { cwd?: string }) => { loaded: boolean; files: string[] };
+};
+loadEnvFile({ cwd: path.dirname(fileURLToPath(import.meta.url)) });
+
 const { sendOrPreviewReorderEmail } = require('./utils/reorderEmailService.cjs') as {
   sendOrPreviewReorderEmail: (payload: unknown) => Promise<{
     ok: boolean;
@@ -70,7 +75,6 @@ const { createBackupScheduler } = require('./utils/backupScheduler.cjs') as {
     intervalHours: number;
     retention: number;
     remoteDir?: string;
-    fileExtension?: '.sqlite' | '.json';
     runOnStart?: boolean;
     logger?: (line: string) => void;
   }) => {
@@ -135,11 +139,6 @@ const LOGIN_ATTEMPT_LIMIT = 8;
 const LOCKOUT_THRESHOLD = 5;
 const LOCKOUT_DURATION_MS = 30 * 60 * 1000; // 30 دقيقة
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-const configuredDbPath = process.env.ERP_DB_PATH?.trim();
-const nodeDbPath = configuredDbPath
-  ? path.resolve(configuredDbPath)
-  : path.resolve(__dirname, 'data', 'erp_database.sqlite');
-
 const DEFAULT_BOOT_USERS: User[] = [
   { id: 'user_1', name: 'مدير النظام', username: 'admin', roleId: 'admin', isActive: true },
 ];
@@ -811,7 +810,7 @@ async function canCallerMutateStoreKey(caller: User, roles: Role[], key: string,
 }
 
 async function startServer() {
-  db = await createStorageEngine({ dbPath: nodeDbPath });
+  db = await createStorageEngine();
   auditLog = createServerAuditLog({
     filePath: process.env.ERP_AUDIT_LOG_PATH?.trim()
       ? path.resolve(process.env.ERP_AUDIT_LOG_PATH.trim())
@@ -830,8 +829,7 @@ async function startServer() {
   let backupScheduler: { stop: () => void; status?: () => { lastSuccessAt: string | null; lastFailureAt: string | null; lastSizeBytes: number } } | null = null;
 
   app.get('/health', async (_req: Request, res: Response) => {
-    // A cheap `SELECT 1` proves the connection is usable, unlike a file-exists
-    // check which stays true when the database is corrupt or locked.
+    // A cheap `SELECT 1` proves the PostgreSQL connection is usable.
     const health = await db.health();
     res.status(health.ok ? 200 : 503).json({
       ok: health.ok,
@@ -885,9 +883,9 @@ async function startServer() {
       '# HELP erp_db_up Whether the database answered a liveness probe (1 = up).',
       '# TYPE erp_db_up gauge',
       `erp_db_up ${health.ok ? 1 : 0}`,
-      '# HELP erp_db_engine Database backend (1 = sqlite, 2 = postgres).',
+      '# HELP erp_db_engine PostgreSQL database backend.',
       '# TYPE erp_db_engine gauge',
-      `erp_db_engine ${db.kind === 'postgres' ? 2 : 1}`,
+      'erp_db_engine 2',
       '# HELP erp_backup_last_success_timestamp_seconds Unix time of the last successful backup (0 = never).',
       '# TYPE erp_backup_last_success_timestamp_seconds gauge',
       `erp_backup_last_success_timestamp_seconds ${backupSuccessTs}`,
@@ -928,6 +926,8 @@ async function startServer() {
         hasConfiguredData: stats.storeKeysCount > 0,
         requiresSetup: false,
         companyName: settingsObj.companyName,
+        dbKind: db.kind,
+        backupFileExtension: db.backupFileExtension,
         dbPath: stats.dbPath,
         sizeBytes: stats.sizeBytes,
       });
@@ -940,6 +940,10 @@ async function startServer() {
       hasConfiguredData: stats.storeKeysCount > 0,
       requiresSetup: !users.some((u) => Boolean(u.passwordHash)),
       companyName: settingsObj.companyName,
+      dbKind: db.kind,
+      backupFileExtension: db.backupFileExtension,
+      dbPath: stats.dbPath,
+      sizeBytes: stats.sizeBytes,
     });
   });
 
@@ -1205,6 +1209,16 @@ async function startServer() {
     'INVALID_INVOICE_DISCOUNT',
     'INVALID_INVOICE_PARTY',
     'CREDIT_LIMIT_EXCEEDED',
+    'MISSING_WAREHOUSE_REFERENCE',
+    'MISSING_ITEM_REFERENCE',
+    'MISSING_CUSTOMER_REFERENCE',
+    'MISSING_SUPPLIER_REFERENCE',
+    'MISSING_INVOICE_REFERENCE',
+    'MISSING_ACCOUNT_REFERENCE',
+    'MISSING_ROLE_REFERENCE',
+    'DUPLICATE_ID',
+    'INVOICE_TOTAL_MISMATCH',
+    'VOUCHER_PARTY_MISMATCH',
     'BUSINESS_RULE_VIOLATION',
   ]);
 
@@ -1369,8 +1383,14 @@ async function startServer() {
       });
       res.json(result);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'تعذر ترحيل البيانات السابقة.';
-      res.status(400).json({ ok: false, error: msg });
+      const error = err as { code?: string; message?: string; details?: unknown };
+      const msg = error.message || 'تعذر ترحيل البيانات السابقة.';
+      res.status(storageErrorStatus(error.code)).json({
+        ok: false,
+        error: msg,
+        code: error.code,
+        details: error.details,
+      });
     }
   });
 
@@ -1634,7 +1654,6 @@ async function startServer() {
         intervalHours: Number.isFinite(intervalHours) && intervalHours > 0 ? intervalHours : 24,
         retention: Number.isSafeInteger(retention) && retention > 0 ? retention : 30,
         remoteDir,
-        fileExtension: db.backupFileExtension,
         runOnStart: process.env.ERP_BACKUP_RUN_ON_START !== 'false',
         logger: (line) => {
           console.log(line);

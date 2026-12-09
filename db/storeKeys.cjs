@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Shared storage-key contract used by both the SQLite and PostgreSQL engines.
+ * Shared storage-key contract used by the PostgreSQL engine and API layers.
  * Keeping the allow-list in one place guarantees the Express/Electron layers
  * cannot drift apart when a new module is added.
  */

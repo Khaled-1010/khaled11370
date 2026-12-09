@@ -8,6 +8,15 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const projectRoot = path.resolve(__dirname, '..');
+const testDatabaseUrl = process.env.ERP_TEST_AUTH_DATABASE_URL?.trim();
+const testDatabaseIsDisposable = (() => {
+    if (!testDatabaseUrl) return false;
+    try {
+        return /(?:^|[_-])auth[_-]test$/i.test(decodeURIComponent(new URL(testDatabaseUrl).pathname.slice(1)));
+    } catch {
+        return false;
+    }
+})();
 
 function waitForServer(child) {
     let output = '';
@@ -79,18 +88,22 @@ test('LAN server refuses network binding without a stable session secret', { tim
     assert.match(output, /requires a stable SESSION_SECRET of at least 32 bytes/);
 });
 
-test('server setup, login, storage authorization, and item-cost redaction work end to end', { timeout: 30000 }, async () => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'erp-server-auth-'));
+test('server setup, login, storage authorization, and item-cost redaction work end to end', {
+    timeout: 30000,
+    skip: !testDatabaseIsDisposable,
+}, async () => {
+    const directory = path.join(os.tmpdir(), `erp-server-auth-${Date.now()}`);
     const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts', '--lan'], {
         cwd: projectRoot,
         env: {
             ...process.env,
+            DATABASE_URL: testDatabaseUrl,
             HOST: '',
             PORT: '0',
             AUTO_PORT: 'true',
             SESSION_SECRET: 'integration-test-secret-with-at-least-32-bytes',
-            ERP_DB_PATH: path.join(directory, 'integration.sqlite'),
-            NODE_ENV: 'development',
+            ERP_DATA_DIR: directory,
+            NODE_ENV: 'test',
         },
         stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -221,6 +234,18 @@ test('server setup, login, storage authorization, and item-cost redaction work e
             },
         });
         assert.equal(seeded.response.status, 200);
+
+        const brokenReference = await requestJson(baseUrl, '/api/storage/set', {
+            method: 'POST',
+            token: adminToken,
+            body: {
+                key: 'erp_transactions',
+                value: [{ id: 'T-ORPHAN', itemId: 'missing-item', warehouseId: 'wh-1' }],
+                expectedRevision: 0,
+            },
+        });
+        assert.equal(brokenReference.response.status, 422);
+        assert.equal(brokenReference.payload.code, 'MISSING_ITEM_REFERENCE');
 
         const failedLogin = await requestJson(baseUrl, '/api/auth/login', {
             method: 'POST',

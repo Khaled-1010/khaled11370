@@ -1,20 +1,19 @@
 import { createRequire } from 'node:module';
-import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const storageEngine = require('./storageEngine.cjs') as {
     createStorageEngine: (options?: CreateStorageEngineOptions) => Promise<StorageEngine>;
-    resolveBackendKind: () => StorageEngineKind;
 };
 
-export type StorageEngineKind = 'sqlite' | 'postgres';
+export type StorageEngineKind = 'postgres';
 
 export interface CreateStorageEngineOptions {
-    dbPath?: string;
+    dataDir?: string;
     connectionString?: string;
     ssl?: boolean | { rejectUnauthorized: boolean };
     maxConnections?: number;
     connectAttempts?: number;
+    retryDelayMs?: number;
 }
 
 export interface StorageItemResult {
@@ -77,7 +76,7 @@ export interface StorageEngine {
     kind: StorageEngineKind;
     dbPath: string;
     dataDir: string;
-    backupFileExtension: '.sqlite' | '.json';
+    backupFileExtension: '.json';
     isAllowedStoreKey: (key: string) => boolean;
     loadAll: () => Promise<StorageLoadAllResult>;
     getItem: (key: string) => Promise<StorageItemResult>;
@@ -104,11 +103,7 @@ export interface StorageEngine {
     getStats: (options?: { skipIntegrity?: boolean }) => Promise<StorageStats>;
     health: () => Promise<StorageHealth>;
     backupToPath: (baseDir: string, rawFileName?: string) => Promise<StorageBackupResult>;
-    importFromSqliteFile?: (
-        sourceFilePath: string,
-        allowedRootDir?: string
-    ) => Promise<{ ok: boolean; importedKeys: number }>;
-    importFromJsonFile?: (
+    importFromJsonFile: (
         sourceFilePath: string,
         allowedRootDir?: string
     ) => Promise<{ ok: boolean; importedKeys: number }>;
@@ -132,11 +127,6 @@ export interface StorageEngine {
     ) => Promise<string | null>;
     getEncryptedSecretStatus: (name: 'gemini_api_key') => Promise<EncryptedSecretStatus>;
     deleteEncryptedSecret: (name: 'gemini_api_key') => Promise<{ ok: boolean }>;
-    importEncryptedSecretRecord?: (
-        name: 'gemini_api_key',
-        ciphertext: string,
-        meta?: { method?: string; maskedHint?: string; updatedAt?: string }
-    ) => Promise<{ ok: boolean }>;
     createSession: (sessionId: string, userId: string, expiresAt: number) => Promise<void>;
     isSessionActive: (sessionId: string, userId: string, expiresAt: number) => Promise<boolean>;
     revokeSession: (sessionId: string) => Promise<boolean>;
@@ -146,17 +136,8 @@ export interface StorageEngine {
 export const ALLOWED_EXACT_KEYS: Set<string> = require('./storeKeys.cjs').ALLOWED_EXACT_KEYS;
 export const isAllowedStoreKey: (key: string) => boolean = require('./storeKeys.cjs').isAllowedStoreKey;
 
-export function resolveDefaultNodeDbPath(baseDir: string = process.cwd()): string {
-    return path.resolve(baseDir, 'data', 'erp_database.sqlite');
-}
-
 export function createStorageEngine(
     options: CreateStorageEngineOptions = {}
 ): Promise<StorageEngine> {
-    return storageEngine.createStorageEngine({
-        ...options,
-        dbPath: options.dbPath || resolveDefaultNodeDbPath(),
-    });
+    return storageEngine.createStorageEngine(options);
 }
-
-export const resolveBackendKind = storageEngine.resolveBackendKind;

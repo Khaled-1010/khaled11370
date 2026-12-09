@@ -4,7 +4,7 @@
 # ============================================================================
 
 services:
-  # --- تطبيق ERP (خادم Express + PostgreSQL افتراضيًا، وSQLite كاحتياط) ---
+  # --- تطبيق ERP (خادم Express + PostgreSQL) ---
   app:
     build:
       context: .
@@ -18,12 +18,9 @@ services:
     environment:
       - NODE_ENV=production
       - SESSION_SECRET=${SESSION_SECRET:?Set SESSION_SECRET in .env.production}
-      # PostgreSQL is the production database. The SQLite path is only used if
-      # you explicitly switch ERP_DB_BACKEND=sqlite (kept for fallback/rollback).
-      - ERP_DB_BACKEND=${ERP_DB_BACKEND:-postgres}
       - DATABASE_URL=postgresql://${POSTGRES_USER:-erp}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.production}@postgres:5432/${POSTGRES_DB:-erp}
       - DATABASE_SSL=false
-      - ERP_DB_PATH=/data/erp_database.sqlite
+      - ERP_DATA_DIR=/data
       - HOST=0.0.0.0
       - PORT=3000
       # Scheduled backups: local copy in the data volume, remote copy on the

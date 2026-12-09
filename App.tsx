@@ -86,9 +86,7 @@ export type Page =
     | 'reports' | 'users' | 'barcode' | 'backup' | 'settings';
 
 const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ bootstrapInfo }) => {
-    const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
-        return bootstrapInfo.mode !== 'browser-local' && Boolean(bootstrapInfo.authenticated);
-    });
+    const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => Boolean(bootstrapInfo.authenticated));
     const [currentPage, setCurrentPage] = useState<Page>('dashboard');
 
     const [warehouses, setWarehouses] = useState<Warehouse[]>(() => loadStoredArray('erp_warehouses', []));
@@ -117,7 +115,7 @@ const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ boots
     });
 
     const [currentUserId, setCurrentUserId] = useState<string>(() => {
-        if (bootstrapInfo.mode !== 'browser-local' && bootstrapInfo.activeUserId) {
+        if (bootstrapInfo.activeUserId) {
             return bootstrapInfo.activeUserId;
         }
         return getStoredString(CURRENT_USER_STORAGE_KEY, 'user_1') || 'user_1';
@@ -135,13 +133,13 @@ const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ boots
         return normalizeAppSettings(saved, defaultSettings, warehouses);
     });
 
-    const persistReady = bootstrapInfo.mode !== 'browser-local' && isAuthenticated;
+    const persistReady = isAuthenticated;
     const persistInitializedRef = useRef(false);
     const skipInitialSyncKeysRef = useRef<Set<string>>(new Set());
 
     if (persistReady && !persistInitializedRef.current) {
         persistInitializedRef.current = true;
-        if (bootstrapInfo.mode === 'node-sqlite' || bootstrapInfo.mode === 'electron-ipc') {
+        if (bootstrapInfo.mode === 'server-api' || bootstrapInfo.mode === 'electron-ipc') {
             const skip = new Set<string>();
             for (const k of [
                 'erp_auth',
@@ -180,12 +178,11 @@ const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ boots
     };
 
     const canPersistStore = (permissions: Parameters<typeof userHasAnyPermission>[1]): boolean => {
-        if (bootstrapInfo.mode === 'browser-local') return true;
         return userHasAnyPermission(currentUser, [...permissions, 'manage_backup'], roles) ||
             userCanRestoreBackup(currentUser, roles);
     };
 
-    // Persist through unified storageBridge (Electron IPC / Node SQLite / browser fallback)
+    // Persist through PostgreSQL via the server API or Electron IPC.
     useEffect(() => { if (persistReady && !shouldSkipInitialSync('erp_auth')) setStoredValue('erp_auth', isAuthenticated ? 'true' : 'false'); }, [isAuthenticated, persistReady]);
     useEffect(() => { if (persistReady && canPersistStore(['manage_warehouses']) && !shouldSkipInitialSync('erp_warehouses')) setStoredValue('erp_warehouses', warehouses); }, [warehouses, persistReady, currentUser, roles]);
     useEffect(() => { if (persistReady && canPersistStore(['manage_items']) && !shouldSkipInitialSync('erp_items')) setStoredValue('erp_items', items); }, [items, persistReady, currentUser, roles]);
@@ -233,16 +230,7 @@ const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ boots
     }, []);
 
     const [emailAlertBanner, setEmailAlertBanner] = useState<{ text: string; mailtoUrl?: string } | null>(null);
-    const [storageProblem, setStorageProblem] = useState<{ type: string; message: string } | null>(() =>
-        bootstrapInfo.mode === 'browser-local'
-            ? {
-                  type: 'error',
-                  message:
-                      'تعذر الاتصال بقاعدة بيانات الخادم. يعمل التطبيق الآن بوضع التخزين المحلي للمتصفح ' +
-                      'ولن تُزامن البيانات مع الخادم. لا تُدخل بيانات حقيقية قبل استعادة الاتصال.',
-              }
-            : null
-    );
+    const [storageProblem, setStorageProblem] = useState<{ type: string; message: string } | null>(null);
     const isSendingEmailRef = useRef(false);
 
     useEffect(() => {
@@ -805,7 +793,7 @@ const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ boots
                         onNavigate={page => handleNavigate(page as Page)}
                         canAccessTargetPage={target => canAccessPage(currentUser, target, roles)}
                         onRestoreSessionUser={userId => setCurrentUserId(userId)}
-                        onApplySqliteStores={importedStores => {
+                        onApplyPostgresStores={importedStores => {
                             applyHydratedStores(importedStores);
                         }}
                         setAllData={{
@@ -891,8 +879,6 @@ const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ boots
     if (!isAuthenticated) {
         return (
             <Login
-                users={users}
-                roles={roles}
                 companyName={bootstrapInfo.companyName || settings.companyName}
                 storageMode={bootstrapInfo.mode}
                 requiresSetup={bootstrapInfo.requiresSetup}
@@ -992,6 +978,7 @@ const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ boots
 
 const App: React.FC = () => {
     const [bootstrapInfo, setBootstrapInfo] = useState<StorageBootstrapInfo | null>(null);
+    const [bootstrapError, setBootstrapError] = useState('');
 
     useEffect(() => {
         let active = true;
@@ -999,30 +986,33 @@ const App: React.FC = () => {
             .then(info => {
                 if (active) setBootstrapInfo(info);
             })
-            .catch(() => {
-                if (active) {
-                    setBootstrapInfo({
-                        mode: typeof window !== 'undefined' && window.electronStorage?.isElectron
-                            ? 'electron-ipc'
-                            : 'browser-local',
-                        authenticated: false,
-                        requiresSetup: false,
-                        hasConfiguredData: false,
-                    });
-                }
+            .catch(error => {
+                if (active) setBootstrapError(error instanceof Error ? error.message : String(error));
             });
         return () => {
             active = false;
         };
     }, []);
 
+    if (bootstrapError) {
+        return (
+            <div className="flex items-center justify-center min-h-screen bg-gray-900 text-gray-200 p-6" dir="rtl">
+                <div className="bg-gray-800 border border-red-500/40 rounded-2xl px-8 py-7 text-center space-y-3 shadow-2xl max-w-lg w-full">
+                    <h2 className="text-base font-bold text-white">تعذر الاتصال بقاعدة PostgreSQL</h2>
+                    <p className="text-sm text-red-300 break-words">{bootstrapError}</p>
+                    <p className="text-xs text-gray-400">تحقق من اتصال الخادم وإعدادات DATABASE_URL ثم أعد تحميل التطبيق.</p>
+                </div>
+            </div>
+        );
+    }
+
     if (!bootstrapInfo) {
         return (
             <div className="flex items-center justify-center min-h-screen bg-gray-900 text-gray-200 p-6" dir="rtl">
                 <div className="bg-gray-800 border border-gray-700 rounded-2xl px-8 py-7 text-center space-y-3 shadow-2xl max-w-sm w-full">
                     <div className="w-10 h-10 mx-auto rounded-full border-2 border-indigo-500 border-t-transparent animate-spin" />
-                    <h2 className="text-base font-bold text-white">جاري تهيئة محرك قاعدة البيانات المحلية</h2>
-                    <p className="text-xs text-gray-400">يتم الآن الاتصال بمحرك SQLite وتحميل بيانات النظام بأمان...</p>
+                    <h2 className="text-base font-bold text-white">جاري الاتصال بقاعدة PostgreSQL</h2>
+                    <p className="text-xs text-gray-400">يتم التحقق من الاتصال وتحميل بيانات النظام بأمان...</p>
                 </div>
             </div>
         );

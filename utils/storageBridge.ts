@@ -1,7 +1,7 @@
 import type { ElectronDbStats } from '../types/electron.d.ts';
 import type { Role, User } from '../types.ts';
 
-export type StorageBackendMode = 'electron-ipc' | 'node-sqlite' | 'browser-local';
+export type StorageBackendMode = 'electron-ipc' | 'server-api';
 
 export interface StorageBootstrapInfo {
     mode: StorageBackendMode;
@@ -12,6 +12,8 @@ export interface StorageBootstrapInfo {
     hasConfiguredData: boolean;
     requiresSetup?: boolean;
     companyName?: string;
+    dbKind: 'postgres';
+    backupFileExtension: '.json';
     dbPath?: string;
     sizeBytes?: number;
 }
@@ -53,7 +55,7 @@ let storageWritesBlocked = false;
 
 // Held strictly in JS memory (never written to localStorage/sessionStorage)
 let inMemoryServerToken: string | null = null;
-let detectedMode: StorageBackendMode = 'browser-local';
+let detectedMode: StorageBackendMode = 'server-api';
 let lastKnownDbStats: ElectronDbStats | null = null;
 let hydrateInFlight: Promise<StorageBootstrapInfo> | null = null;
 
@@ -121,16 +123,6 @@ function collectLegacyLocalStorageEntries(): Record<string, unknown> {
 
 function mirrorStoreIntoCache(key: string, value: unknown): void {
     memoryCache.set(key, value);
-    if (typeof window === 'undefined' || !window.localStorage || window.electronStorage?.isElectron) return;
-    try {
-        if (typeof value === 'string' && (key === 'erp_auth' || key === 'erp_current_user_id' || key === 'erp_active_report_user_id' || key === 'erp_last_backup_at')) {
-            window.localStorage.setItem(key, value);
-        } else {
-            window.localStorage.setItem(key, JSON.stringify(value));
-        }
-    } catch {
-        // Ignore browser quota limits since SQLite is primary store
-    }
 }
 
 function serverHeaders(withJson = false): Record<string, string> {
@@ -231,11 +223,35 @@ export async function flushStorageWrites(keepalive = false): Promise<void> {
 
     const run = async () => {
         if (typeof window !== 'undefined' && window.electronStorage?.isElectron) {
-            await window.electronStorage.setBatch(batch);
+            const expectedRevisions = Object.fromEntries(
+                Object.keys(batch).map((key) => [key, storeRevisions.get(key) ?? 0])
+            );
+            const result = await window.electronStorage.setBatch(batch, expectedRevisions);
+            if (!result.ok && result.code === 'STORE_REVISION_CONFLICT') {
+                requeueBatch();
+                storageWritesBlocked = true;
+                consecutiveStorageFailures = 0;
+                notifyStorageProblem(
+                    'conflict',
+                    'حُفظ تعديل من جلسة أخرى أولاً. لم يُستبدل ذلك التعديل؛ أعد تحميل التطبيق ثم كرر عملك.'
+                );
+                return;
+            }
+            if (!result.ok) {
+                if (result.permanent) {
+                    storageWritesBlocked = true;
+                    consecutiveStorageFailures = 0;
+                    const reason = result.error || 'رفض الخادم حفظ البيانات لمخالفتها قواعد الترابط أو الأعمال.';
+                    notifyStorageProblem('conflict', `${reason} أعد تحميل البيانات لمراجعة الحالة المحفوظة.`);
+                    return;
+                }
+                throw new Error(`تعذر تأكيد حفظ البيانات عبر Electron (${result.code || 'UNKNOWN'}).`);
+            }
+            updateStoreRevisions(result.revisions);
             consecutiveStorageFailures = 0;
             return;
         }
-        if (detectedMode === 'node-sqlite') {
+        if (detectedMode === 'server-api') {
             const expectedRevisions = Object.fromEntries(
                 Object.keys(batch).map((key) => [key, storeRevisions.get(key) ?? 0])
             );
@@ -330,7 +346,7 @@ function scheduleFlush(): void {
 export function setStoredValue(key: string, value: unknown, immediate = false): void {
     mirrorStoreIntoCache(key, value);
     if (
-        (typeof window !== 'undefined' && window.electronStorage?.isElectron || detectedMode === 'node-sqlite') &&
+        (typeof window !== 'undefined' && window.electronStorage?.isElectron || detectedMode === 'server-api') &&
         (key === 'erp_auth' || key === 'erp_current_user_id' || key === 'erp_active_report_user_id')
     ) {
         return;
@@ -356,10 +372,20 @@ export function removeStoredValue(key: string): void {
     }
     if (typeof window !== 'undefined' && window.electronStorage?.isElectron) {
         if (key === 'erp_auth' || key === 'erp_current_user_id' || key === 'erp_active_report_user_id') return;
-        void window.electronStorage.removeItem(key);
+        const expectedRevision = storeRevisions.get(key) ?? 0;
+        void window.electronStorage.removeItem(key, expectedRevision).then(() => {
+            storeRevisions.delete(key);
+        }).catch((error: unknown) => {
+            notifyStorageProblem(
+                error instanceof Error && error.message.includes('STORE_REVISION_CONFLICT') ? 'conflict' : 'error',
+                error instanceof Error && error.message.includes('STORE_REVISION_CONFLICT')
+                    ? 'لم يُحذف القسم لأن جلسة أخرى عدّلته. أعد تحميل التطبيق ثم أعد المحاولة.'
+                    : `تعذر تأكيد حذف البيانات عبر Electron${error instanceof Error ? `: ${error.message}` : '.'}`
+            );
+        });
         return;
     }
-    if (detectedMode === 'node-sqlite') {
+    if (detectedMode === 'server-api') {
         if (key === 'erp_auth' || key === 'erp_current_user_id' || key === 'erp_active_report_user_id') return;
         const expectedRevision = storeRevisions.get(key) ?? 0;
         void fetch('/api/storage/remove', {
@@ -399,16 +425,20 @@ export function hydrateStorageEngine(): Promise<StorageBootstrapInfo> {
 }
 
 async function runHydrateStorageEngine(): Promise<StorageBootstrapInfo> {
-    // 1. Electron IPC path (direct desktop SQLite)
+    // 1. Electron IPC path (direct desktop database)
     if (typeof window !== 'undefined' && window.electronStorage?.isElectron) {
         detectedMode = 'electron-ipc';
+        replaceStoreRevisions({});
         if (!window.electronAuth) {
             throw new Error('Electron authentication bridge is unavailable.');
         }
         const auth = await window.electronAuth.getStatus();
+        const engine = await window.electronStorage.ping();
+        if (engine.engine !== 'postgres') {
+            throw new Error('UNSUPPORTED_STORAGE_ENGINE: PostgreSQL is the only supported database.');
+        }
         if (auth.authenticated) {
-            const loaded = await window.electronStorage.loadAll();
-            for (const [k, v] of Object.entries(loaded.stores)) mirrorStoreIntoCache(k, v);
+            await loadAllFromElectron();
             try {
                 lastKnownDbStats = await window.electronStorage.getStats();
             } catch {
@@ -423,67 +453,89 @@ async function runHydrateStorageEngine(): Promise<StorageBootstrapInfo> {
             activeRole: auth.activeRole,
             hasConfiguredData: !auth.requiresSetup,
             requiresSetup: auth.requiresSetup,
+            dbKind: 'postgres',
+            backupFileExtension: '.json',
         };
     }
 
-    // 2. Node/Express SQLite bridge (bounded timeout so startup never hangs indefinitely)
+    // 2. Express API backed exclusively by PostgreSQL.
     try {
         const bootRes = await fetchWithTimeout('/api/storage/bootstrap', {
             method: 'GET',
             credentials: 'include',
             headers: serverHeaders(false),
         }, 6000);
-        if (bootRes.ok) {
-            detectedMode = 'node-sqlite';
-            const boot = (await bootRes.json()) as {
-                ok: boolean;
-                authenticated: boolean;
-                activeUserId?: string;
-                activeUser?: Omit<User, 'passwordHash'>;
-                activeRole?: Role;
-                token?: string;
-                hasConfiguredData: boolean;
-                companyName?: string;
-                requiresSetup?: boolean;
-                dbPath?: string;
-                sizeBytes?: number;
-                revisionByKey?: Record<string, number>;
-            };
-            replaceStoreRevisions(boot.revisionByKey);
-            storageWritesBlocked = false;
-            if (boot.token) {
-                inMemoryServerToken = boot.token;
-            }
-            if (boot.authenticated) {
-                await loadAllFromNodeSqlite();
-            }
-            return {
-                mode: 'node-sqlite',
-                authenticated: Boolean(boot.authenticated),
-                activeUserId: boot.activeUserId,
-                activeUser: boot.activeUser,
-                activeRole: boot.activeRole,
-                hasConfiguredData: Boolean(boot.hasConfiguredData),
-                requiresSetup: Boolean(boot.requiresSetup),
-                companyName: boot.companyName,
-                dbPath: boot.dbPath,
-                sizeBytes: boot.sizeBytes,
-            };
+        if (!bootRes.ok) {
+            throw new Error(`POSTGRES_BOOTSTRAP_FAILED: HTTP ${bootRes.status}`);
         }
-    } catch {
-        // Fallback cleanly to local browser mode if server unreachable or timed out
+        const boot = (await bootRes.json()) as {
+            ok: boolean;
+            authenticated: boolean;
+            activeUserId?: string;
+            activeUser?: Omit<User, 'passwordHash'>;
+            activeRole?: Role;
+            token?: string;
+            hasConfiguredData: boolean;
+            companyName?: string;
+            requiresSetup?: boolean;
+            dbKind?: 'postgres';
+            backupFileExtension?: '.json';
+            dbPath?: string;
+            sizeBytes?: number;
+            revisionByKey?: Record<string, number>;
+        };
+        if (!boot.ok || boot.dbKind !== 'postgres') {
+            throw new Error('UNSUPPORTED_STORAGE_ENGINE: The server is not using PostgreSQL.');
+        }
+        detectedMode = 'server-api';
+        replaceStoreRevisions(boot.revisionByKey);
+        storageWritesBlocked = false;
+        if (boot.token) {
+            inMemoryServerToken = boot.token;
+        }
+        if (boot.authenticated) {
+            await loadAllFromServerApi();
+        }
+        return {
+            mode: 'server-api',
+            authenticated: Boolean(boot.authenticated),
+            activeUserId: boot.activeUserId,
+            activeUser: boot.activeUser,
+            activeRole: boot.activeRole,
+            hasConfiguredData: Boolean(boot.hasConfiguredData),
+            requiresSetup: Boolean(boot.requiresSetup),
+            companyName: boot.companyName,
+            dbKind: 'postgres',
+            backupFileExtension: '.json',
+            dbPath: boot.dbPath,
+            sizeBytes: boot.sizeBytes,
+        };
+    } catch (error) {
+        detectedMode = 'server-api';
+        replaceStoreRevisions({});
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new Error(`تعذر الاتصال بخادم PostgreSQL. تحقق من تشغيل الخادم وإعدادات الاتصال. ${detail}`);
     }
+}
 
-    detectedMode = 'browser-local';
+export async function loadAllFromElectron(): Promise<Record<string, unknown>> {
+    if (typeof window === 'undefined' || !window.electronStorage?.isElectron) {
+        throw new Error('Electron storage bridge is unavailable.');
+    }
+    const loaded = await window.electronStorage.loadAll();
+    replaceStoreRevisions(loaded.revisionByKey);
+    storageWritesBlocked = false;
+    for (const [key, value] of Object.entries(loaded.stores)) {
+        mirrorStoreIntoCache(key, value);
+    }
     return {
-        mode: 'browser-local',
-        authenticated: getStoredString('erp_auth') === 'true',
-        activeUserId: getStoredString('erp_current_user_id') || undefined,
-        hasConfiguredData: typeof window !== 'undefined' && Boolean(window.localStorage?.getItem('erp_items')),
+        ...loaded.stores,
+        __activeUser: loaded.sessionContext?.user,
+        __activeRole: loaded.sessionContext?.role,
     };
 }
 
-export async function loadAllFromNodeSqlite(): Promise<Record<string, unknown>> {
+export async function loadAllFromServerApi(): Promise<Record<string, unknown>> {
     const res = await fetchWithTimeout('/api/storage/load', {
         method: 'GET',
         credentials: 'include',
@@ -506,12 +558,22 @@ export async function loadAllFromNodeSqlite(): Promise<Record<string, unknown>> 
     if (!('erp_items' in data.stores)) {
         const legacy = collectLegacyLocalStorageEntries();
         if (Object.keys(legacy).length > 0) {
-            await fetch('/api/storage/migrate', {
+            const migrateRes = await fetch('/api/storage/migrate', {
                 method: 'POST',
                 credentials: 'include',
                 headers: serverHeaders(true),
                 body: JSON.stringify({ entries: legacy }),
             });
+            if (!migrateRes.ok) {
+                let reason = 'تعذر ترحيل البيانات المحلية القديمة إلى PostgreSQL.';
+                try {
+                    const payload = await migrateRes.json() as { error?: string };
+                    if (payload?.error) reason = payload.error;
+                } catch {
+                    // Keep the generic reason when the body is not JSON.
+                }
+                notifyStorageProblem('error', reason);
+            }
             const reloaded = await fetch('/api/storage/load', {
                 method: 'GET',
                 credentials: 'include',
@@ -547,7 +609,7 @@ export async function loadAllFromNodeSqlite(): Promise<Record<string, unknown>> 
     };
 }
 
-export async function loginWithServerSqlite(params: {
+export async function loginWithServer(params: {
     username: string;
     password: string;
 }): Promise<{
@@ -583,7 +645,7 @@ export async function loginWithServerSqlite(params: {
     if (data.token) {
         inMemoryServerToken = data.token;
     }
-    const stores = await loadAllFromNodeSqlite();
+    const stores = await loadAllFromServerApi();
     return {
         ok: true,
         user: data.user,
@@ -592,7 +654,7 @@ export async function loginWithServerSqlite(params: {
     };
 }
 
-export async function setupAdminOnServerSqlite(params: {
+export async function setupAdminOnServer(params: {
     name: string;
     username: string;
     password: string;
@@ -618,7 +680,7 @@ export async function setupAdminOnServerSqlite(params: {
         return { ok: false, error: data.error || 'تعذر إنشاء حساب مدير النظام.' };
     }
     if (data.token) inMemoryServerToken = data.token;
-    return { ok: true, user: data.user, stores: await loadAllFromNodeSqlite() };
+    return { ok: true, user: data.user, stores: await loadAllFromServerApi() };
 }
 
 export async function switchServerSessionUser(targetUserId: string): Promise<boolean> {
@@ -626,7 +688,7 @@ export async function switchServerSessionUser(targetUserId: string): Promise<boo
         const result = await window.electronAuth.switchUser(targetUserId);
         return Boolean(result.ok);
     }
-    if (detectedMode !== 'node-sqlite') return true;
+    if (detectedMode !== 'server-api') return true;
     const res = await fetch('/api/auth/switch-user', {
         method: 'POST',
         credentials: 'include',
@@ -645,7 +707,7 @@ export async function logoutServerSession(): Promise<void> {
         await window.electronAuth.logout();
         return;
     }
-    if (detectedMode !== 'node-sqlite') return;
+    if (detectedMode !== 'server-api') return;
     try {
         await fetch('/api/auth/logout', {
             method: 'POST',
@@ -668,7 +730,7 @@ export async function fetchDatabaseStats(): Promise<ElectronDbStats | null> {
         lastKnownDbStats = stats;
         return stats;
     }
-    if (detectedMode === 'node-sqlite') {
+    if (detectedMode === 'server-api') {
         const res = await fetch('/api/storage/stats', {
             method: 'GET',
             credentials: 'include',
@@ -686,7 +748,7 @@ export async function verifyDatabaseIntegrity(): Promise<{ ok: boolean; status: 
     if (typeof window !== 'undefined' && window.electronStorage?.isElectron) {
         return window.electronStorage.verifyIntegrity();
     }
-    if (detectedMode === 'node-sqlite') {
+    if (detectedMode === 'server-api') {
         const res = await fetch('/api/storage/verify', {
             method: 'POST',
             credentials: 'include',
@@ -698,54 +760,83 @@ export async function verifyDatabaseIntegrity(): Promise<{ ok: boolean; status: 
     return null;
 }
 
-export async function exportSqliteDatabaseFile(): Promise<{
+export function resolveExportDownloadFilename(
+    contentDisposition: string | null
+): string {
+    if (contentDisposition) {
+        const utf8Match = /filename\*=UTF-8''([^;\s]+)/i.exec(contentDisposition);
+        if (utf8Match?.[1]) {
+            try {
+                const decoded = decodeURIComponent(utf8Match[1]).replace(/[/\\]/g, '_').trim();
+                if (decoded) return decoded;
+            } catch {
+                // Fall through to standard filename parsing
+            }
+        }
+        const basicMatch = /filename="?([^";\r\n]+)"?/i.exec(contentDisposition);
+        if (basicMatch?.[1]) {
+            const clean = basicMatch[1].replace(/[/\\]/g, '_').trim();
+            if (clean) return clean;
+        }
+    }
+    const today = new Date().toISOString().split('T')[0];
+    return `erp_backup_${today}.json`;
+}
+
+export async function exportDatabaseBackup(): Promise<{
     ok: boolean;
     canceled?: boolean;
     filePath?: string;
+    fileName?: string;
     sizeBytes?: number;
     error?: string;
 }> {
     await flushStorageWrites();
     if (typeof window !== 'undefined' && window.electronStorage?.isElectron) {
-        return window.electronStorage.exportSqliteFile();
+        return window.electronStorage.exportBackupFile();
     }
-    if (detectedMode === 'node-sqlite') {
+    if (detectedMode === 'server-api') {
         const res = await fetch('/api/storage/export-db', {
             method: 'GET',
             credentials: 'include',
             headers: serverHeaders(false),
         });
         if (!res.ok) {
-            return { ok: false, error: 'تعذر تصدير ملف قاعدة البيانات من الخادم.' };
+            return { ok: false, error: 'تعذر تصدير نسخة PostgreSQL من الخادم.' };
         }
+        const fileName = resolveExportDownloadFilename(
+            res.headers.get('content-disposition')
+        );
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
-        link.download = `erp_database_${new Date().toISOString().split('T')[0]}.sqlite`;
+        link.download = fileName;
         link.click();
         URL.revokeObjectURL(url);
-        return { ok: true, sizeBytes: blob.size };
+        return { ok: true, fileName, sizeBytes: blob.size };
     }
-    return { ok: false, error: 'تصدير ملف SQLite الثنائي متاح عند التشغيل عبر محرك SQLite.' };
+    return { ok: false, error: 'تعذر الاتصال بخادم PostgreSQL لتصدير النسخة.' };
 }
 
-export async function importSqliteDatabaseFileElectron(): Promise<{
+export async function importPostgresBackupElectron(): Promise<{
     ok: boolean;
     canceled?: boolean;
     importedKeys?: number;
     stores?: Record<string, unknown>;
+    revisionByKey?: Record<string, number>;
     fileName?: string;
     error?: string;
 }> {
     if (typeof window !== 'undefined' && window.electronStorage?.isElectron) {
-        const res = await window.electronStorage.importSqliteFile();
+        const res = await window.electronStorage.importBackupFile();
         if (res.ok && res.stores) {
+            replaceStoreRevisions(res.revisionByKey);
             for (const [k, v] of Object.entries(res.stores)) {
                 mirrorStoreIntoCache(k, v);
             }
         }
         return res;
     }
-    return { ok: false, error: 'استيراد ملف .sqlite المباشر متاح داخل تطبيق سطح المكتب (Electron).' };
+    return { ok: false, error: 'استيراد نسخة قاعدة PostgreSQL متاح داخل تطبيق سطح المكتب.' };
 }

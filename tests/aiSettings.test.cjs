@@ -6,9 +6,6 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const Database = require('better-sqlite3');
-
-const { initSqliteDatabase } = require('../db/sqliteEngine.cjs');
 const {
     formatGeminiErrorMessage,
     maskGeminiApiKey,
@@ -17,6 +14,15 @@ const {
 } = require('../utils/aiKeyHelpers.cjs');
 
 const projectRoot = path.resolve(__dirname, '..');
+const testDatabaseUrl = process.env.ERP_TEST_AI_DATABASE_URL?.trim();
+const testDatabaseIsDisposable = (() => {
+    if (!testDatabaseUrl) return false;
+    try {
+        return /(?:^|[_-])ai[_-]test$/i.test(decodeURIComponent(new URL(testDatabaseUrl).pathname.slice(1)));
+    } catch {
+        return false;
+    }
+})();
 
 function waitForServer(child) {
     let output = '';
@@ -154,76 +160,23 @@ test('formatGeminiErrorMessage normalizes IPC wrappers, SDK JSON errors, and net
     assert.match(networkRes.message, /شبكة|الإنترنت|خوادم/);
 });
 
-test('sqliteEngine encrypts, isolates, detects unreadable secrets, and deletes cleanly', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'erp-ai-secret-'));
-    const dbPath = path.join(dir, 'erp.sqlite');
-    const sampleSecret = 'AIzaSySecretKeyTest_987654321';
-
-    let dbEngine = initSqliteDatabase(dbPath);
-    try {
-        assert.throws(() => dbEngine.setEncryptedSecret('other_secret', sampleSecret), /INVALID_SECRET_NAME/);
-        assert.throws(() => dbEngine.setEncryptedSecret('gemini_api_key', 'bad key with spaces'), /صيغة مفتاح/);
-
-        const saved = dbEngine.setEncryptedSecret('gemini_api_key', sampleSecret);
-        assert.equal(saved.ok, true);
-        assert.equal(saved.method, 'aes-256-gcm');
-        assert.equal(saved.maskedHint, '••••••••4321');
-
-        // Plaintext key must never appear in stores or raw erp_meta ciphertext
-        const loaded = dbEngine.loadAll();
-        assert.equal(JSON.stringify(loaded.stores).includes(sampleSecret), false);
-
-        const rawDb = new Database(dbPath, { readonly: true });
-        const metaRow = rawDb.prepare("SELECT meta_value FROM erp_meta WHERE meta_key = 'secret:gemini_api_key'").get();
-        rawDb.close();
-        assert.ok(metaRow && metaRow.meta_value.startsWith('aes256gcm_v1:'));
-        assert.equal(metaRow.meta_value.includes(sampleSecret), false);
-
-        assert.equal(dbEngine.getEncryptedSecret('gemini_api_key'), sampleSecret);
-
-        // Simulate mismatched master key file
-        dbEngine.checkpointAndClose();
-        fs.writeFileSync(path.join(dir, '.erp_secrets.key'), 'f'.repeat(64), 'utf8');
-        dbEngine = initSqliteDatabase(dbPath);
-        assert.equal(dbEngine.getEncryptedSecret('gemini_api_key'), null);
-        const statusAfterMismatch = resolveGeminiKeyStatus({
-            encryptedKey: dbEngine.getEncryptedSecret('gemini_api_key'),
-            secretStatus: dbEngine.getEncryptedSecretStatus('gemini_api_key'),
-            rawEnv: '',
-        });
-        assert.equal(statusAfterMismatch.decryptionFailed, true);
-        assert.equal(statusAfterMismatch.encryptedKeyConfigured, false);
-
-        // Simulate electron-safe-storage record read in Node mode
-        dbEngine.setEncryptedSecret('gemini_api_key', '', {
-            ciphertext: 'safe_v1:AAAA',
-            method: 'electron-safe-storage',
-            maskedHint: '••••••••4321',
-        });
-        assert.equal(dbEngine.getEncryptedSecret('gemini_api_key'), null);
-        assert.equal(dbEngine.getEncryptedSecretStatus('gemini_api_key').method, 'electron-safe-storage');
-
-        dbEngine.deleteEncryptedSecret('gemini_api_key');
-        assert.equal(dbEngine.getEncryptedSecretStatus('gemini_api_key').configured, false);
-    } finally {
-        dbEngine.checkpointAndClose();
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-});
-
-test('AI settings API endpoints enforce RBAC, encryption, disabled-analysis guard, and deletion', { timeout: 30000 }, async () => {
+test('AI settings API endpoints enforce RBAC, encryption, disabled-analysis guard, and deletion', {
+    timeout: 30000,
+    skip: !testDatabaseIsDisposable,
+}, async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'erp-ai-server-'));
     const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
         cwd: projectRoot,
         env: {
             ...process.env,
+            DATABASE_URL: testDatabaseUrl,
             HOST: '127.0.0.1',
             PORT: '0',
             AUTO_PORT: 'true',
             SESSION_SECRET: 'ai-settings-integration-secret-at-least-32-bytes',
-            ERP_DB_PATH: path.join(dir, 'ai_integration.sqlite'),
+            ERP_DATA_DIR: dir,
             GEMINI_API_KEY: '',
-            NODE_ENV: 'development',
+            NODE_ENV: 'test',
         },
         stdio: ['ignore', 'pipe', 'pipe'],
     });

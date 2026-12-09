@@ -1,5 +1,11 @@
 'use strict';
 
+/**
+ * CommonJS mirror of utils/ledgerValidation.ts for Node-side processing.
+ * Keep both files in sync; the browser bundle uses the
+ * TypeScript ESM version because Vite cannot import CommonJS source files.
+ */
+
 const VALIDATION_MESSAGES = Object.freeze({
     invalidCollection: 'بيانات القيود اليومية غير صالحة.',
     invalidEntry: 'يوجد قيد يومية غير مكتمل أو مكرر.',
@@ -18,7 +24,13 @@ function toCents(value) {
 }
 
 function validateJournalEntry(entry, accountIds) {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.id !== 'string' || !entry.id.trim()) {
+    if (
+        !entry ||
+        typeof entry !== 'object' ||
+        Array.isArray(entry) ||
+        typeof entry.id !== 'string' ||
+        !entry.id.trim()
+    ) {
         return { ok: false, code: 'INVALID_ENTRY', error: VALIDATION_MESSAGES.invalidEntry };
     }
 
@@ -31,7 +43,13 @@ function validateJournalEntry(entry, accountIds) {
     let creditCents = 0;
 
     for (const line of entry.lines) {
-        if (!line || typeof line !== 'object' || Array.isArray(line) || typeof line.accountId !== 'string' || !line.accountId.trim()) {
+        if (
+            !line ||
+            typeof line !== 'object' ||
+            Array.isArray(line) ||
+            typeof line.accountId !== 'string' ||
+            !line.accountId.trim()
+        ) {
             return { ok: false, code: 'INVALID_ACCOUNT', error: VALIDATION_MESSAGES.invalidAccount };
         }
         if (allowedAccounts && !allowedAccounts.has(line.accountId)) {

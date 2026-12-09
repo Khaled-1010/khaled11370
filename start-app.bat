@@ -14,7 +14,7 @@ if errorlevel 1 (
     goto :fail
 )
 
-if not exist "node_modules\better-sqlite3\package.json" (
+if not exist "node_modules\pg\package.json" (
     echo [تجهيز] تثبيت الحزم الاعتمادية من القفل تلقائياً عبر npm ci...
     call npm ci
     if errorlevel 1 (

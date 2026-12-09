@@ -66,12 +66,12 @@ import {
 } from './icons/Icons.tsx';
 import type { ElectronDbStats } from '../types/electron.d.ts';
 import {
-    exportSqliteDatabaseFile,
+    exportDatabaseBackup,
     fetchDatabaseStats,
     flushStorageWrites,
     getStorageBackendMode,
     getStoredString,
-    importSqliteDatabaseFileElectron,
+    importPostgresBackupElectron,
     setStoredValue,
     verifyDatabaseIntegrity,
 } from '../utils/storageBridge.ts';
@@ -94,7 +94,7 @@ interface BackupProps {
     onNavigate?: (page: ErpPageId) => void;
     canAccessTargetPage?: (page: ErpPageId) => boolean;
     onRestoreSessionUser?: (userId: string) => void;
-    onApplySqliteStores?: (stores: Record<string, unknown>) => void;
+    onApplyPostgresStores?: (stores: Record<string, unknown>) => void;
     setAllData: {
         setItems: React.Dispatch<React.SetStateAction<Item[]>>;
         setWarehouses: React.Dispatch<React.SetStateAction<Warehouse[]>>;
@@ -158,7 +158,7 @@ const Backup: React.FC<BackupProps> = ({
     onNavigate,
     canAccessTargetPage,
     onRestoreSessionUser,
-    onApplySqliteStores,
+    onApplyPostgresStores,
     setAllData,
     onResetDefaults,
 }) => {
@@ -218,7 +218,6 @@ const Backup: React.FC<BackupProps> = ({
     }, [snapshots]);
 
     const refreshDbStats = async () => {
-        if (storageMode === 'browser-local') return;
         try {
             await flushStorageWrites();
             const stats = await fetchDatabaseStats();
@@ -854,14 +853,14 @@ const Backup: React.FC<BackupProps> = ({
 
     const canNav = (page: ErpPageId) => Boolean(onNavigate && (!canAccessTargetPage || canAccessTargetPage(page)));
 
-    const handleVerifySqliteIntegrity = async () => {
+    const handleVerifyPostgresIntegrity = async () => {
         setIsDbBusy(true);
         try {
             await flushStorageWrites();
             const res = await verifyDatabaseIntegrity();
             await refreshDbStats();
             if (res?.ok) {
-                showStatus('success', `تم فحص ملف قاعدة البيانات SQLite (PRAGMA integrity_check): الحالة سليمة (${res.status}).`);
+                showStatus('success', `تم فحص اتصال وسلامة قاعدة PostgreSQL: الحالة سليمة (${res.status}).`);
             } else {
                 showStatus('error', `تنبيه فحص قاعدة البيانات: ${res?.status || 'تعذر التحقق من قاعدة البيانات.'}`);
             }
@@ -870,55 +869,58 @@ const Backup: React.FC<BackupProps> = ({
         }
     };
 
-    const handleExportSqliteBinary = async () => {
+    const handleExportPostgresBackup = async () => {
         if (!canExportBackup || !canExportSecurityData) {
             showStatus('error', 'صلاحية تصدير النسخ الاحتياطية وبيانات الأمان مطلوبة.');
             return;
         }
         setIsDbBusy(true);
         try {
-            const res = await exportSqliteDatabaseFile();
+            const res = await exportDatabaseBackup();
             if (res.canceled) return;
             if (!res.ok) {
-                showStatus('error', res.error || 'تعذر تصدير ملف قاعدة البيانات (.sqlite).');
+                showStatus('error', res.error || 'تعذر تصدير نسخة قاعدة البيانات.');
                 return;
             }
             const nowIso = new Date().toISOString();
             setLastBackupAt(nowIso);
             setStoredValue(LAST_BACKUP_KEY, nowIso, true);
             recordBackupAudit(
-                'تصدير قاعدة بيانات SQLite ثنائية',
-                `تم إنشاء نسخة SQLite صافية (${res.sizeBytes ? `${Math.round(res.sizeBytes / 1024)} KB` : 'مكتمل'})`
+                'تصدير نسخة PostgreSQL',
+                `تم إنشاء نسخة PostgreSQL (${res.fileName || '.json'} · ${res.sizeBytes ? `${Math.round(res.sizeBytes / 1024)} KB` : 'مكتمل'})`
             );
-            showStatus('success', 'تم تصدير ملف قاعدة البيانات المحلي (.sqlite) بنجاح.');
+            showStatus(
+                'success',
+                `تم تصدير نسخة PostgreSQL (${res.fileName || '.json'}) بنجاح.`
+            );
             await refreshDbStats();
         } finally {
             setIsDbBusy(false);
         }
     };
 
-    const handleImportSqliteBinaryElectron = async () => {
+    const handleImportPostgresBackupElectron = async () => {
         if (!canRestoreBackup) {
             showStatus('error', 'صلاحية استعادة النسخ الاحتياطية مطلوبة.');
             return;
         }
         setIsDbBusy(true);
         try {
-            const res = await importSqliteDatabaseFileElectron();
+            const res = await importPostgresBackupElectron();
             if (res.canceled) return;
             if (!res.ok || !res.stores) {
-                showStatus('error', res.error || 'تعذر استيراد ملف قاعدة البيانات (.sqlite).');
+                showStatus('error', res.error || 'تعذر استيراد نسخة قاعدة البيانات.');
                 return;
             }
-            if (onApplySqliteStores) {
-                onApplySqliteStores(res.stores);
+            if (onApplyPostgresStores) {
+                onApplyPostgresStores(res.stores);
             }
             setSnapshots(loadSnapshotsSafe());
             setLastBackupAt(getStoredString(LAST_BACKUP_KEY, ''));
             setAuxTick(t => t + 1);
             recordBackupAudit(
-                'استيراد قاعدة بيانات SQLite ثنائية',
-                `الملف: ${res.fileName || 'database.sqlite'} · الجداول المستعادة: ${res.importedKeys ?? 0}`
+                'استيراد نسخة PostgreSQL',
+                `الملف: ${res.fileName || 'database.json'} · الأقسام المستعادة: ${res.importedKeys ?? 0}`
             );
             showStatus(
                 'success',
@@ -1004,12 +1006,12 @@ const Backup: React.FC<BackupProps> = ({
                 </div>
                 <div className="bg-gray-800/90 p-5 rounded-xl border border-gray-700/70">
                     <p className="text-xs font-medium text-gray-400">
-                        {storageMode === 'browser-local' ? 'حجم النسخة / تخزين المتصفح' : 'حجم قاعدة البيانات (SQLite)'}
+                        {dbStats ? 'حجم قاعدة PostgreSQL' : 'الحجم التقريبي للبيانات'}
                     </p>
                     <p className="text-2xl font-bold text-indigo-400 font-mono tabular-nums mt-2">
-                        {formatArabicNumber(storageMode !== 'browser-local' && dbStats ? dbTotalKb : estimatedSizeKb)} KB
+                        {formatArabicNumber(dbStats ? dbTotalKb : estimatedSizeKb)} KB
                     </p>
-                    {storageMode !== 'browser-local' && dbStats ? (
+                    {dbStats ? (
                         <p className="text-[11px] text-emerald-400 mt-1.5 font-mono tabular-nums">
                             وضع {dbStats.journalMode.toUpperCase()} · {formatArabicNumber(dbStats.storeKeysCount)} جداول · تخزين غير محدود
                         </p>
@@ -1063,17 +1065,17 @@ const Backup: React.FC<BackupProps> = ({
                 </div>
             </div>
 
-            {/* Local SQLite Engine Diagnostics & Binary Backup Panel */}
+            {/* Database Engine Diagnostics & Binary/Logical Backup Panel */}
             <div className="bg-gray-800/90 rounded-xl border border-indigo-500/30 p-5 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
                 <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2.5">
-                        <h3 className="text-base font-semibold text-white">محرك قاعدة البيانات المحلية (SQLite / better-sqlite3)</h3>
+                        <h3 className="text-base font-semibold text-white">
+                            قاعدة البيانات المركزية (PostgreSQL)
+                        </h3>
                         <span className="text-xs font-medium text-emerald-400">
                             {storageMode === 'electron-ipc'
                                 ? '· متصل عبر Electron IPC الآمن'
-                                : storageMode === 'node-sqlite'
-                                ? '· متصل بملف SQLite المحلي على الخادم'
-                                : '· وضع المتصفح الاحتياطي'}
+                                : '· متصل بخادم PostgreSQL عبر API'}
                         </span>
                     </div>
                     {dbStats ? (
@@ -1082,44 +1084,42 @@ const Backup: React.FC<BackupProps> = ({
                         </p>
                     ) : (
                         <p className="text-xs text-gray-400">
-                            يتم حفظ كافة السجلات والفواتير تلقائياً بنمط الكتابة المتقدمة WAL لحماية البيانات من الفقدان أو الانقطاع المفاجئ.
+                            يتم حفظ كافة السجلات والفواتير تلقائياً بنمط الكتابة الآمنة لحماية البيانات من الفقدان أو الانقطاع المفاجئ.
                         </p>
                     )}
                 </div>
 
-                {storageMode !== 'browser-local' && (
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                        type="button"
+                        disabled={isDbBusy}
+                        onClick={handleVerifyPostgresIntegrity}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-gray-900 hover:bg-gray-700 border border-gray-700 text-xs font-medium text-gray-200 disabled:opacity-50 transition-colors"
+                    >
+                        <ArrowPathIcon className="w-4 h-4 text-emerald-400" />
+                        فحص اتصال PostgreSQL
+                    </button>
+                    <button
+                        type="button"
+                        disabled={isDbBusy}
+                        onClick={handleExportPostgresBackup}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-xs font-semibold text-white disabled:opacity-50 transition-colors"
+                    >
+                        <ArrowDownTrayIcon className="w-4 h-4" />
+                        تصدير نسخة القاعدة (.json)
+                    </button>
+                    {storageMode === 'electron-ipc' && (
                         <button
                             type="button"
                             disabled={isDbBusy}
-                            onClick={handleVerifySqliteIntegrity}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-gray-900 hover:bg-gray-700 border border-gray-700 text-xs font-medium text-gray-200 disabled:opacity-50 transition-colors"
+                            onClick={handleImportPostgresBackupElectron}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white disabled:opacity-50 transition-colors"
                         >
-                            <ArrowPathIcon className="w-4 h-4 text-emerald-400" />
-                            فحص سلامة SQLite
+                            <ArrowUpTrayIcon className="w-4 h-4" />
+                            استيراد نسخة قاعدة البيانات
                         </button>
-                        <button
-                            type="button"
-                            disabled={isDbBusy}
-                            onClick={handleExportSqliteBinary}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-xs font-semibold text-white disabled:opacity-50 transition-colors"
-                        >
-                            <ArrowDownTrayIcon className="w-4 h-4" />
-                            تصدير ملف .sqlite
-                        </button>
-                        {storageMode === 'electron-ipc' && (
-                            <button
-                                type="button"
-                                disabled={isDbBusy}
-                                onClick={handleImportSqliteBinaryElectron}
-                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white disabled:opacity-50 transition-colors"
-                            >
-                                <ArrowUpTrayIcon className="w-4 h-4" />
-                                استيراد ملف .sqlite
-                            </button>
-                        )}
-                    </div>
-                )}
+                    )}
+                </div>
             </div>
 
             {/* System Cross-Module Integrity Audit & Auto-Repair Panel */}

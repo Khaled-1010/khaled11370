@@ -48,3 +48,7 @@ certbot/
 .env.production
 .env.production.local
 
+
+# Local installers
+postgresql_*.exe
+

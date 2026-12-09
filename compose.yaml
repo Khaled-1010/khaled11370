@@ -11,10 +11,9 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: "3000"
-      ERP_DB_BACKEND: ${ERP_DB_BACKEND:-postgres}
       DATABASE_URL: postgresql://${POSTGRES_USER:-erp}:${POSTGRES_PASSWORD:-erp_local_password}@postgres:5432/${POSTGRES_DB:-erp}
       DATABASE_SSL: "false"
-      ERP_DB_PATH: /data/erp_database.sqlite
+      ERP_DATA_DIR: /data
       ERP_BACKUP_DIR: /data/backups
       ERP_BACKUP_REMOTE_DIR: /backups/remote
       ERP_BACKUP_INTERVAL_HOURS: ${ERP_BACKUP_INTERVAL_HOURS:-24}

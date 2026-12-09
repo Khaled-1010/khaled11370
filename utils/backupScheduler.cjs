@@ -6,9 +6,8 @@
  * Every interval it creates a consistent online backup via the storage engine
  * (`backupToPath`), writes a SHA-256 checksum, copies the pair to an optional
  * remote/mounted directory (NAS, external disk, cloud-synced folder) and prunes
- * old generations. The engine decides the file format: a binary SQLite copy or
- * a logical JSON snapshot for PostgreSQL. A failed backup is logged and retried
- * on the next tick instead of crashing the server.
+ * old generations. PostgreSQL backups are logical JSON snapshots. A failed
+ * backup is logged and retried on the next tick instead of crashing the server.
  */
 
 const crypto = require('node:crypto');
@@ -16,19 +15,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const BACKUP_PREFIX = 'erp_backup_';
-const BACKUP_SUFFIX = '.sqlite';
 
-function normalizeExtension(rawExtension) {
-    const ext = typeof rawExtension === 'string' ? rawExtension.trim() : '';
-    if (ext === '.json') return '.json';
-    return BACKUP_SUFFIX;
-}
-
-function timestampName(date = new Date(), extension = BACKUP_SUFFIX) {
+function timestampName(date = new Date()) {
     const pad = (value) => String(value).padStart(2, '0');
     return (
         `${BACKUP_PREFIX}${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}` +
-        `_${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}${normalizeExtension(extension)}`
+        `_${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}.json`
     );
 }
 
@@ -39,12 +31,11 @@ async function sha256File(filePath) {
     return hash.digest('hex');
 }
 
-function listBackups(dir, extension = BACKUP_SUFFIX) {
-    const suffix = normalizeExtension(extension);
+function listBackups(dir) {
     try {
         return fs
             .readdirSync(dir)
-            .filter((name) => name.startsWith(BACKUP_PREFIX) && name.endsWith(suffix))
+            .filter((name) => name.startsWith(BACKUP_PREFIX) && name.endsWith('.json'))
             .sort()
             .reverse();
     } catch {
@@ -52,10 +43,10 @@ function listBackups(dir, extension = BACKUP_SUFFIX) {
     }
 }
 
-function pruneDirectory(dir, retention, extension = BACKUP_SUFFIX) {
+function pruneDirectory(dir, retention) {
     if (!Number.isSafeInteger(retention) || retention < 1) return 0;
     const removed = [];
-    for (const name of listBackups(dir, extension).slice(retention)) {
+    for (const name of listBackups(dir).slice(retention)) {
         const target = path.join(dir, name);
         try {
             fs.rmSync(target, { force: true });
@@ -77,7 +68,6 @@ async function performBackup(options) {
     const backupDir = path.resolve(options.backupDir);
     const retention = Number(options.retention);
     const remoteDir = options.remoteDir ? path.resolve(options.remoteDir) : '';
-    const fileExtension = normalizeExtension(options.fileExtension);
     const logger = typeof options.logger === 'function' ? options.logger : console.log;
     const startedAt = Date.now();
 
@@ -85,7 +75,7 @@ async function performBackup(options) {
         fs.mkdirSync(backupDir, { recursive: true });
         if (remoteDir) fs.mkdirSync(remoteDir, { recursive: true });
 
-        const fileName = timestampName(new Date(), fileExtension);
+        const fileName = timestampName();
         const result = await options.db.backupToPath(backupDir, fileName);
         const checksum = await sha256File(result.filePath);
         await fs.promises.writeFile(`${result.filePath}.sha256`, `${checksum}  ${result.fileName}\n`, 'utf8');
@@ -98,8 +88,8 @@ async function performBackup(options) {
             remotePath = remoteTarget;
         }
 
-        const prunedLocal = pruneDirectory(backupDir, retention, fileExtension);
-        const prunedRemote = remoteDir ? pruneDirectory(remoteDir, retention, fileExtension) : 0;
+        const prunedLocal = pruneDirectory(backupDir, retention);
+        const prunedRemote = remoteDir ? pruneDirectory(remoteDir, retention) : 0;
 
         logger(
             JSON.stringify({

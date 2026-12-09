@@ -4,7 +4,7 @@
  * Append-only server audit trail (JSON Lines).
  *
  * Written by the trusted server process, not by the browser, so it records
- * security-relevant events even when the UI is compromised or the SQLite store
+ * security-relevant events even when the UI is compromised or the database
  * is altered. The file is rotated by size and kept next to the database (or in
  * ERP_AUDIT_LOG_PATH) so it survives an application restart.
  */

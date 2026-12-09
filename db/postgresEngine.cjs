@@ -5,7 +5,7 @@
  *
  * The ERP data model is a small set of JSON documents (one row per store key),
  * so PostgreSQL is used as a durable, transactional key/value store with the
- * exact same contract as the SQLite engine. Writes are serialised with a
+ * shared storage contract. Writes are serialised with a
  * transaction-scoped advisory lock so revision checks + business validation +
  * upserts happen atomically across multiple server instances.
  */
@@ -64,7 +64,7 @@ function safeFileSize(filePath) {
     }
 }
 
-function describeConnection(connectionString) {
+function describeConnection(connectionString, fallback = {}) {
     if (connectionString) {
         try {
             const url = new URL(connectionString);
@@ -75,10 +75,12 @@ function describeConnection(connectionString) {
             return 'postgres';
         }
     }
-    const host = process.env.PGHOST || 'localhost';
-    const port = process.env.PGPORT || '5432';
-    const database = process.env.PGDATABASE || 'erp';
-    return `postgres://${host}:${port}/${database}`;
+    const host = fallback.host || process.env.PGHOST || process.env.POSTGRES_HOST || 'localhost';
+    const port = fallback.port || process.env.PGPORT || process.env.POSTGRES_PORT || '5432';
+    const database = fallback.database || process.env.PGDATABASE || process.env.POSTGRES_DB || 'erp';
+    const user = fallback.user || process.env.PGUSER || process.env.POSTGRES_USER || '';
+    const auth = user ? `${user}@` : '';
+    return `postgres://${auth}${host}:${port}/${database}`;
 }
 
 function resolveSslConfig(rawValue) {
@@ -104,10 +106,13 @@ function initPostgresDatabase(options = {}) {
     const connectionString = String(
         options.connectionString || process.env.DATABASE_URL || ''
     ).trim();
-    const hasDiscreteConfig = Boolean(process.env.PGHOST && process.env.PGDATABASE);
-    if (!connectionString && !hasDiscreteConfig) {
+    const hasPgDiscrete = Boolean(process.env.PGHOST && process.env.PGDATABASE);
+    const hasComposeDiscrete = Boolean(
+        process.env.POSTGRES_DB && (process.env.POSTGRES_USER || process.env.POSTGRES_PASSWORD)
+    );
+    if (!connectionString && !hasPgDiscrete && !hasComposeDiscrete) {
         throw new Error(
-            'PostgreSQL مطلوب لكن DATABASE_URL غير مضبوط (أو استخدم PGHOST/PGDATABASE/PGUSER/PGPASSWORD).'
+            'PostgreSQL مطلوب لكن DATABASE_URL غير مضبوط (أو استخدم PGHOST/PGDATABASE أو POSTGRES_USER/POSTGRES_PASSWORD/POSTGRES_DB).'
         );
     }
 
@@ -127,8 +132,22 @@ function initPostgresDatabase(options = {}) {
         connectionTimeoutMillis: 10000,
         application_name: 'erp-warehouse',
     };
+    const discreteMeta = {};
     if (connectionString) {
         poolConfig.connectionString = connectionString;
+    } else if (!hasPgDiscrete && hasComposeDiscrete) {
+        const parsedPort = Number(process.env.POSTGRES_PORT || 5432);
+        poolConfig.host = (process.env.POSTGRES_HOST || '127.0.0.1').trim();
+        poolConfig.port = Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : 5432;
+        poolConfig.database = process.env.POSTGRES_DB.trim();
+        poolConfig.user = (process.env.POSTGRES_USER || 'erp').trim();
+        if (process.env.POSTGRES_PASSWORD !== undefined) {
+            poolConfig.password = process.env.POSTGRES_PASSWORD;
+        }
+        discreteMeta.host = poolConfig.host;
+        discreteMeta.port = String(poolConfig.port);
+        discreteMeta.database = poolConfig.database;
+        discreteMeta.user = poolConfig.user;
     }
     const ssl = resolveSslConfig(
         options.ssl !== undefined ? options.ssl : process.env.DATABASE_SSL
@@ -140,7 +159,7 @@ function initPostgresDatabase(options = {}) {
         console.error(`[db] PostgreSQL idle client error: ${error instanceof Error ? error.message : error}`);
     });
 
-    const dbPath = describeConnection(connectionString);
+    const dbPath = describeConnection(connectionString, discreteMeta);
 
     function serializeValue(value) {
         const serialized = JSON.stringify(value === undefined ? null : value);
@@ -229,6 +248,7 @@ function initPostgresDatabase(options = {}) {
         }
     }
 
+
     async function getMeta(client, key) {
         const { rows } = await client.query(
             'SELECT meta_value, updated_at FROM erp_meta WHERE meta_key = $1',
@@ -260,12 +280,7 @@ function initPostgresDatabase(options = {}) {
         if (explicit) return path.resolve(explicit);
         const dataDir = process.env.ERP_DATA_DIR?.trim()
             ? path.resolve(process.env.ERP_DATA_DIR.trim())
-            : path.dirname(
-                path.resolve(
-                    process.env.ERP_DB_PATH?.trim() ||
-                        path.join(process.cwd(), 'data', 'erp_database.sqlite')
-                )
-            );
+            : path.resolve(path.join(process.cwd(), 'data'));
         return path.join(dataDir, '.erp_secrets.key');
     }
 
@@ -328,8 +343,7 @@ function initPostgresDatabase(options = {}) {
         const key = resolveMasterKey(true);
         if (!key) {
             throw new Error(
-                'SETTINGS_ENCRYPTION_KEY مطلوب لتشفير مفاتيح API عند استخدام PostgreSQL. ' +
-                'استخدم نفس المفتاح المستخدم مع SQLite للحفاظ على الأسرار المنقولة.'
+                'SETTINGS_ENCRYPTION_KEY مطلوب لتشفير مفاتيح API عند استخدام PostgreSQL.'
             );
         }
         const iv = crypto.randomBytes(12);
@@ -461,31 +475,6 @@ function initPostgresDatabase(options = {}) {
         return { ok: true };
     }
 
-    /**
-     * Copies an already-encrypted secret record verbatim. Used by the one-off
-     * SQLite -> PostgreSQL migration so the AES-GCM ciphertext (and its
-     * provenance metadata) survives without ever exposing the plaintext.
-     */
-    async function importEncryptedSecretRecord(name, ciphertext, meta = {}) {
-        assertAllowedSecretName(name);
-        if (typeof ciphertext !== 'string' || !ciphertext) {
-            throw new Error('INVALID_SECRET_CIPHERTEXT');
-        }
-        const metaJson = JSON.stringify({
-            method: meta && meta.method === 'electron-safe-storage'
-                ? 'electron-safe-storage'
-                : 'aes-256-gcm',
-            maskedHint: typeof meta?.maskedHint === 'string' ? meta.maskedHint : '',
-            updatedAt: typeof meta?.updatedAt === 'string' ? meta.updatedAt : new Date().toISOString(),
-        });
-        const now = new Date();
-        await withWriteTransaction(async (client) => {
-            await setMeta(client, `secret:${name}`, ciphertext, now);
-            await setMeta(client, `secret_meta:${name}`, metaJson, now);
-        });
-        return { ok: true };
-    }
-
     async function loadAll() {
         const { rows } = await pool.query(
             'SELECT store_key, payload, updated_at, revision FROM erp_store'
@@ -570,14 +559,6 @@ function initPostgresDatabase(options = {}) {
             throw new Error('INVALID_BATCH_PAYLOAD');
         }
         return withWriteTransaction(async (client) => {
-            if (
-                Object.prototype.hasOwnProperty.call(entries, 'erp_journal_entries') ||
-                Object.prototype.hasOwnProperty.call(entries, 'erp_accounts')
-            ) {
-                await assertJournalIntegrity(client, entries);
-            }
-            await assertBusinessIntegrity(client, entries);
-
             const keys = Object.keys(entries);
             if (expectedRevisions !== undefined) {
                 for (const key of keys) {
@@ -615,6 +596,13 @@ function initPostgresDatabase(options = {}) {
                     }
                 }
             }
+            if (
+                Object.prototype.hasOwnProperty.call(entries, 'erp_journal_entries') ||
+                Object.prototype.hasOwnProperty.call(entries, 'erp_accounts')
+            ) {
+                await assertJournalIntegrity(client, entries);
+            }
+            await assertBusinessIntegrity(client, entries);
 
             const now = new Date();
             let count = 0;
@@ -640,7 +628,7 @@ function initPostgresDatabase(options = {}) {
                 revisions[key] = Number(rows[0].revision);
                 count += 1;
             }
-            return { count, updatedAt: now.toISOString(), revisions };
+            return { ok: true, count, updatedAt: now.toISOString(), revisions };
         });
     }
 
@@ -670,6 +658,12 @@ function initPostgresDatabase(options = {}) {
                     });
                 }
             }
+            if (key === 'erp_accounts' || key === 'erp_journal_entries') {
+                await assertJournalIntegrity(client, { [key]: [] });
+            }
+            if (BUSINESS_KEYS.has(key)) {
+                await assertBusinessIntegrity(client, { [key]: [] });
+            }
             await client.query('DELETE FROM erp_store WHERE store_key = $1', [key]);
         });
         return { ok: true, key };
@@ -693,6 +687,7 @@ function initPostgresDatabase(options = {}) {
             ) {
                 await assertJournalIntegrity(client, effectiveEntries);
             }
+            await assertBusinessIntegrity(client, effectiveEntries);
 
             let importedCount = 0;
             for (const [key, value] of Object.entries(effectiveEntries)) {
@@ -902,6 +897,12 @@ function initPostgresDatabase(options = {}) {
                 throw new Error(validation.error || 'بيانات القيود اليومية في النسخة غير صالحة.');
             }
         }
+        const businessValidation = validateBusinessState({}, incomingStores, Object.keys(incomingStores));
+        if (!businessValidation.ok) {
+            throw Object.assign(new Error(businessValidation.error || 'BUSINESS_RULE_VIOLATION'), {
+                code: businessValidation.code || 'BUSINESS_RULE_VIOLATION',
+            });
+        }
 
         return withWriteTransaction(async (client) => {
             await client.query('DELETE FROM erp_store');
@@ -968,7 +969,23 @@ function initPostgresDatabase(options = {}) {
         await pool.end();
     }
 
+    function formatPostgresConnectError(error) {
+        const code = error && typeof error === 'object' ? error.code : undefined;
+        const message = error instanceof Error ? error.message : String(error);
+        if (code === '28P01' || code === '28000') {
+            return `فشلت مصادقة PostgreSQL (${dbPath}): اسم المستخدم أو كلمة المرور غير صحيحة (${code}).`;
+        }
+        if (code === '3D000') {
+            return `قاعدة البيانات غير موجودة في PostgreSQL (${dbPath}). أنشئ القاعدة أولاً أو راجع DATABASE_URL / POSTGRES_DB.`;
+        }
+        if (code === 'ECONNREFUSED') {
+            return `خادم PostgreSQL لا يستجيب على (${dbPath}) — تأكد من تشغيل الخدمة واستماعها على المنفذ.`;
+        }
+        return `تعذر الاتصال بقاعدة PostgreSQL (${dbPath}): ${message}`;
+    }
+
     async function init() {
+        const NON_RETRYABLE_PG_CODES = new Set(['28P01', '28000', '3D000']);
         let lastError = null;
         for (let attempt = 1; attempt <= connectAttempts; attempt += 1) {
             try {
@@ -977,6 +994,10 @@ function initPostgresDatabase(options = {}) {
                 break;
             } catch (error) {
                 lastError = error;
+                const code = error && typeof error === 'object' ? error.code : undefined;
+                if (code && NON_RETRYABLE_PG_CODES.has(code)) {
+                    break;
+                }
                 if (attempt < connectAttempts && retryDelayMs > 0) {
                     await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
                 }
@@ -984,10 +1005,7 @@ function initPostgresDatabase(options = {}) {
         }
         if (lastError) {
             await pool.end().catch(() => {});
-            throw new Error(
-                `تعذر الاتصال بقاعدة PostgreSQL (${dbPath}): ` +
-                (lastError instanceof Error ? lastError.message : String(lastError))
-            );
+            throw new Error(formatPostgresConnectError(lastError));
         }
 
         await pool.query(SCHEMA_SQL);
@@ -1013,7 +1031,6 @@ function initPostgresDatabase(options = {}) {
             getEncryptedSecret,
             getEncryptedSecretStatus,
             deleteEncryptedSecret,
-            importEncryptedSecretRecord,
             createSession,
             isSessionActive,
             revokeSession,

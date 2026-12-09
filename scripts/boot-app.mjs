@@ -58,8 +58,8 @@ function printHelp() {
 
 الخيارات:
   --mode=auto|web|dev|desktop|packaged   وضع التشغيل (الافتراضي: auto)
-  --web                                  تشغيل خادم الإنتاج (Node + SQLite + dist) وفتح المتصفح
-  --dev                                  تشغيل بيئة التطوير الكاملة (tsx + Vite + SQLite) وفتح المتصفح
+  --web                                  تشغيل خادم الإنتاج (Node + PostgreSQL + dist) وفتح المتصفح
+  --dev                                  تشغيل بيئة التطوير الكاملة (tsx + Vite + PostgreSQL) وفتح المتصفح
   --desktop                              بناء الواجهة عند الحاجة وتشغيل تطبيق سطح المكتب Electron
   --dev-desktop                          تشغيل خادم التطوير وربطه مباشرة بنافذة Electron في خطوة واحدة
   --packaged                             تشغيل النسخة المجمعة للويندوز مباشرة (release/win-unpacked)
@@ -86,14 +86,6 @@ function runViteBuildIfNeeded(forceRebuild) {
   });
   if (buildRes.status !== 0) {
     throw new Error('فشل بناء الواجهة الأمامية.');
-  }
-}
-
-function cleanStaleNativeBuildDir() {
-  const sqliteBuildDir = path.join(ROOT_DIR, 'node_modules', 'better-sqlite3', 'build');
-  const compiledNode = path.join(sqliteBuildDir, 'Release', 'better_sqlite3.node');
-  if (fs.existsSync(sqliteBuildDir) && !fs.existsSync(compiledNode)) {
-    fs.rmSync(sqliteBuildDir, { recursive: true, force: true });
   }
 }
 
@@ -205,7 +197,6 @@ async function main() {
     throw new Error(`يتطلب التشغيل Node.js الإصدار 22 أو أحدث (الحالي: ${process.versions.node}).`);
   }
 
-  cleanStaleNativeBuildDir();
 
   const activeMode = opts.mode === 'auto' ? resolveAutoMode() : opts.mode;
   const children = [];
@@ -290,7 +281,7 @@ async function main() {
     return;
   }
 
-  // web (production static + SQLite API) or dev (tsx + Vite middleware + SQLite API)
+  // web (production static + PostgreSQL API) or dev (tsx + Vite middleware + PostgreSQL API)
   const isDev = activeMode === 'dev';
   if (!isDev) {
     runViteBuildIfNeeded(opts.rebuild);

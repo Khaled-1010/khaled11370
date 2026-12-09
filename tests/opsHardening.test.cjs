@@ -18,8 +18,8 @@ function fakeDb(fileNameHint) {
     return {
         async backupToPath(dir, name) {
             const filePath = path.join(dir, fileNameHint || name);
-            fs.writeFileSync(filePath, 'sqlite-backup-bytes');
-            return { ok: true, filePath, fileName: fileNameHint || name, sizeBytes: 'sqlite-backup-bytes'.length };
+            fs.writeFileSync(filePath, 'postgres-backup-json');
+            return { ok: true, filePath, fileName: fileNameHint || name, sizeBytes: 'postgres-backup-json'.length };
         },
     };
 }
@@ -39,7 +39,7 @@ test('scheduled backup writes a checksum, copies off-device, and logs success', 
         });
 
         assert.ok(result);
-        const checksum = crypto.createHash('sha256').update('sqlite-backup-bytes').digest('hex');
+        const checksum = crypto.createHash('sha256').update('postgres-backup-json').digest('hex');
         assert.equal(result.checksum, checksum);
         assert.equal(fs.readFileSync(`${result.filePath}.sha256`, 'utf8').split('  ')[0], checksum);
         assert.ok(fs.existsSync(path.join(remoteDir, result.fileName)));
@@ -54,16 +54,16 @@ test('backup prunes oldest generations while keeping the configured retention', 
     const root = tempDir();
     try {
         for (let index = 1; index <= 5; index += 1) {
-            const name = `erp_backup_2026010${index}_000000.sqlite`;
+            const name = `erp_backup_2026010${index}_000000.json`;
             fs.writeFileSync(path.join(root, name), name);
             fs.writeFileSync(path.join(root, `${name}.sha256`), 'x');
         }
         const removed = pruneDirectory(root, 2);
         assert.equal(removed, 3);
-        const remaining = fs.readdirSync(root).filter((name) => name.endsWith('.sqlite'));
+        const remaining = fs.readdirSync(root).filter((name) => name.endsWith('.json'));
         assert.deepEqual(remaining.sort(), [
-            'erp_backup_20260104_000000.sqlite',
-            'erp_backup_20260105_000000.sqlite',
+            'erp_backup_20260104_000000.json',
+            'erp_backup_20260105_000000.json',
         ]);
     } finally {
         fs.rmSync(root, { recursive: true, force: true });

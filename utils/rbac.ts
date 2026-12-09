@@ -118,7 +118,7 @@ export const ALL_PERMISSIONS_META: PermissionMeta[] = [
     {
         id: 'export_backup',
         label: 'تصدير النسخ الاحتياطي',
-        description: 'إنشاء نسخة JSON أو ملف SQLite للبيانات التشغيلية',
+        description: 'إنشاء نسخة JSON للبيانات التشغيلية',
         group: 'administration',
         groupLabel: 'الإدارة والأمان',
     },

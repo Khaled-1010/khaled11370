@@ -19,7 +19,7 @@ try {
         throw 'لم يتم العثور على Node.js. يرجى تثبيت Node.js 22 أو أحدث.'
     }
 
-    if (-not (Test-Path (Join-Path $ScriptDir 'node_modules\better-sqlite3\package.json'))) {
+    if (-not (Test-Path (Join-Path $ScriptDir 'node_modules\pg\package.json'))) {
         Write-Host '[تجهيز] تثبيت الحزم الاعتمادية من القفل (npm ci)...' -ForegroundColor Yellow
         & npm ci
         if ($LASTEXITCODE -ne 0) {

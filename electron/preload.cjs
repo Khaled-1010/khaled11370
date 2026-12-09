@@ -12,8 +12,8 @@ const CHANNELS = Object.freeze({
     MIGRATE_LEGACY: 'erp-db:migrate-legacy',
     STATS: 'erp-db:stats',
     VERIFY_INTEGRITY: 'erp-db:verify-integrity',
-    EXPORT_SQLITE: 'erp-db:export-sqlite-file',
-    IMPORT_SQLITE: 'erp-db:import-sqlite-file',
+    EXPORT_BACKUP: 'erp-db:export-backup-file',
+    IMPORT_BACKUP: 'erp-db:import-backup-file',
 });
 
 const AI_CHANNELS = Object.freeze({
@@ -62,17 +62,23 @@ contextBridge.exposeInMainWorld('electronStorage', Object.freeze({
         }
         return ipcRenderer.invoke(CHANNELS.SET_ITEM, { key, value });
     },
-    setBatch: (entries) => {
+    setBatch: (entries, expectedRevisions) => {
         if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
             return Promise.reject(new Error('INVALID_BATCH_PAYLOAD'));
         }
-        return ipcRenderer.invoke(CHANNELS.SET_BATCH, entries);
+        if (
+            expectedRevisions !== undefined &&
+            (!expectedRevisions || typeof expectedRevisions !== 'object' || Array.isArray(expectedRevisions))
+        ) {
+            return Promise.reject(new Error('INVALID_STORE_REVISIONS'));
+        }
+        return ipcRenderer.invoke(CHANNELS.SET_BATCH, { entries, expectedRevisions });
     },
-    removeItem: (key) => {
+    removeItem: (key, expectedRevision) => {
         if (typeof key !== 'string' || !key.trim()) {
             return Promise.reject(new Error('INVALID_STORAGE_KEY'));
         }
-        return ipcRenderer.invoke(CHANNELS.REMOVE_ITEM, key);
+        return ipcRenderer.invoke(CHANNELS.REMOVE_ITEM, { key, expectedRevision });
     },
     migrateFromLegacy: (entries) => {
         if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
@@ -82,9 +88,9 @@ contextBridge.exposeInMainWorld('electronStorage', Object.freeze({
     },
     getStats: () => ipcRenderer.invoke(CHANNELS.STATS),
     verifyIntegrity: () => ipcRenderer.invoke(CHANNELS.VERIFY_INTEGRITY),
-    exportSqliteFile: (suggestedName) =>
-        ipcRenderer.invoke(CHANNELS.EXPORT_SQLITE, typeof suggestedName === 'string' ? suggestedName : undefined),
-    importSqliteFile: () => ipcRenderer.invoke(CHANNELS.IMPORT_SQLITE),
+    exportBackupFile: (suggestedName) =>
+        ipcRenderer.invoke(CHANNELS.EXPORT_BACKUP, typeof suggestedName === 'string' ? suggestedName : undefined),
+    importBackupFile: () => ipcRenderer.invoke(CHANNELS.IMPORT_BACKUP),
 }));
 
 contextBridge.exposeInMainWorld('electronAi', Object.freeze({

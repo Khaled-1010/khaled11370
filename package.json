@@ -1,7 +1,7 @@
 {
   "name": "erp-warehouse-system",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "نظام متكامل لإدارة المخازن والمحاسبة المالية",
   "author": "ERP Warehouse Accounting",
   "repository": {
@@ -17,6 +17,7 @@
     "start:lan": "node server.ts --lan",
     "start:auto": "node server.ts --auto-port",
     "test": "node --import tsx --test",
+    "pg:check": "node scripts/check-postgres.mjs",
     "backup:now": "node scripts/backup-now.mjs",
     "boot": "node scripts/boot-app.mjs",
     "boot:web": "node scripts/boot-app.mjs --web",
@@ -36,10 +37,8 @@
   },
   "dependencies": {
     "@google/genai": "latest",
-    "@types/better-sqlite3": "^9.6.0",
     "@types/express": "^5.0.6",
     "@types/nodemailer": "^8.0.2",
-    "better-sqlite3": "^13.2.0",
     "electron-updater": "^6.8.11",
     "express": "^5.3.0",
     "html2canvas": "^1.4.1",
@@ -87,14 +86,10 @@
       "build/icon.png",
       "app-update.yml",
       "package.json",
-      "!node_modules/{@esbuild,esbuild,tsx,@types,react,react-dom,lucide-react,xlsx,jspdf,html2canvas}/**/*",
-      "!node_modules/better-sqlite3/build/**/*"
+      "!node_modules/{@esbuild,esbuild,tsx,@types,react,react-dom,lucide-react,xlsx,jspdf,html2canvas}/**/*"
     ],
     "npmRebuild": false,
     "asar": true,
-    "asarUnpack": [
-      "node_modules/better-sqlite3/**/*"
-    ],
     "win": {
       "verifyUpdateCodeSignature": false,
       "artifactName": "ERP-Warehouse-${version}-win-${arch}.${ext}",

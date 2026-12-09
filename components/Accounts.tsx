@@ -13,7 +13,7 @@ import type {
     Voucher,
 } from '../types.ts';
 import { computeAutoInvoiceJournalEntries, getNextJournalId } from '../utils/erpIntegrity.ts';
-import { validateJournalEntry } from '../utils/ledgerValidation.cjs';
+import { validateJournalEntry } from '../utils/ledgerValidation.ts';
 import Modal from './ui/Modal.tsx';
 import ArabicNumberInput from './ui/ArabicNumberInput.tsx';
 import PrintPreviewModal from './ui/PrintPreviewModal.tsx';

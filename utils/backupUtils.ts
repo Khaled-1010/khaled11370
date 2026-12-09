@@ -950,7 +950,7 @@ export function estimateLocalStorageStats(): {
     quotaKb: number;
     percentUsed: number;
 } {
-    const quotaKb = 5120; // Typical 5MB browser quota (unbounded in SQLite desktop/server mode)
+    const quotaKb = 5120; // Approximate browser storage quota for client-side preferences.
     try {
         if (typeof localStorage === 'undefined') {
             return { usedKb: 0, quotaKb, percentUsed: 0 };

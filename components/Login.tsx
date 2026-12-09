@@ -1,17 +1,15 @@
 import React, { useState } from 'react';
-import type { Role, User } from '../types.ts';
-import { authenticateUser } from '../utils/rbac.ts';
+import type { User } from '../types.ts';
 import { appendAuditLog } from '../utils/reportsCatalog.ts';
 import {
-    loginWithServerSqlite,
-    setupAdminOnServerSqlite,
+    loginWithServer,
+    loadAllFromElectron,
+    setupAdminOnServer,
     type StorageBackendMode,
 } from '../utils/storageBridge.ts';
 import { CubeIcon, UsersIcon } from './icons/Icons.tsx';
 
 interface LoginProps {
-    users: User[];
-    roles: Role[];
     companyName?: string;
     storageMode?: StorageBackendMode;
     requiresSetup?: boolean;
@@ -22,17 +20,15 @@ interface LoginProps {
     ) => void;
 }
 
-const MODE_LABELS: Record<StorageBackendMode, string> = {
-    'electron-ipc': 'قاعدة بيانات محلية مؤمّنة · Electron IPC (SQLite)',
-    'node-sqlite': 'قاعدة بيانات محلية · SQLite (Node Server)',
-    'browser-local': 'تخزين محلي داخل المتصفح',
-};
+function describeStorageMode(mode: string): string {
+    const engine = 'PostgreSQL';
+    const host = mode === 'electron-ipc' ? 'Electron' : 'Node Server';
+    return `${engine} · ${host}`;
+}
 
 const Login: React.FC<LoginProps> = ({
-    users,
-    roles,
     companyName,
-    storageMode = 'browser-local',
+    storageMode = 'server-api',
     requiresSetup = false,
     onLogin,
 }) => {
@@ -44,19 +40,13 @@ const Login: React.FC<LoginProps> = ({
     const [error, setError] = useState('');
     const [isSubmitting, setIsSubmitting] = useState(false);
 
-    const isFirstRunSetup =
-        (storageMode === 'electron-ipc' || storageMode === 'node-sqlite') && requiresSetup;
+    const isFirstRunSetup = requiresSetup;
 
     const readElectronStores = async () => {
         if (!window.electronStorage || !window.electronAuth) {
             throw new Error('تعذر الاتصال بمحرك المصادقة المحلي.');
         }
-        const loaded = await window.electronStorage.loadAll();
-        return {
-            ...loaded.stores,
-            __activeUser: loaded.sessionContext?.user,
-            __activeRole: loaded.sessionContext?.role,
-        };
+        return loadAllFromElectron();
     };
 
     const handleLogin = async (e: React.FormEvent) => {
@@ -87,7 +77,7 @@ const Login: React.FC<LoginProps> = ({
                 return;
             }
 
-            if (storageMode === 'node-sqlite') {
+            if (storageMode === 'server-api') {
                 if (isFirstRunSetup) {
                     if (password.length < 12) {
                         setError('يجب ألا تقل كلمة المرور عن ١٢ حرفاً.');
@@ -97,7 +87,7 @@ const Login: React.FC<LoginProps> = ({
                         setError('كلمة المرور وتأكيدها غير متطابقتين.');
                         return;
                     }
-                    const setup = await setupAdminOnServerSqlite({ name, username, password });
+                    const setup = await setupAdminOnServer({ name, username, password });
                     if (setup.ok && setup.user) {
                         onLogin(setup.user, undefined, setup.stores);
                     } else {
@@ -105,7 +95,7 @@ const Login: React.FC<LoginProps> = ({
                     }
                     return;
                 }
-                const serverRes = await loginWithServerSqlite({ username, password });
+                const serverRes = await loginWithServer({ username, password });
                 if (serverRes.ok && serverRes.user) {
                     appendAuditLog({
                         userId: serverRes.user.id,
@@ -115,7 +105,7 @@ const Login: React.FC<LoginProps> = ({
                         domain: 'المصادقة والجلسات',
                         documentRef: serverRes.user.username || serverRes.user.id,
                         status: 'نجاح',
-                        details: `تسجيل دخول المستخدم "${serverRes.user.name}" عبر قاعدة البيانات SQLite`,
+                        details: `تسجيل دخول المستخدم "${serverRes.user.name}" عبر قاعدة PostgreSQL`,
                     });
                     onLogin(serverRes.user, serverRes.upgradedPasswordHash, serverRes.stores);
                 } else {
@@ -124,43 +114,7 @@ const Login: React.FC<LoginProps> = ({
                 return;
             }
 
-            if (storageMode === 'browser-local') {
-                setError('تسجيل الدخول الآمن يتطلب تشغيل التطبيق عبر Electron أو خادم SQLite.');
-                return;
-            }
-
-            const result = await authenticateUser({
-                users,
-                roles,
-                username,
-                password,
-            });
-
-            if (result.ok && result.user) {
-                appendAuditLog({
-                    userId: result.user.id,
-                    userName: result.user.name,
-                    roleId: result.user.roleId,
-                    action: 'تسجيل دخول ناجح',
-                    domain: 'المصادقة والجلسات',
-                    documentRef: result.user.username || result.user.id,
-                    status: 'نجاح',
-                    details: `تسجيل دخول المستخدم "${result.user.name}" (${result.user.username || result.user.id})`,
-                });
-                onLogin(result.user, result.upgradedPasswordHash);
-            } else {
-                appendAuditLog({
-                    userId: result.user?.id || 'unknown',
-                    userName: result.user?.name || username.trim() || 'مجهول',
-                    roleId: result.user?.roleId || 'unknown',
-                    action: result.reasonCode === 'disabled' ? 'محاولة دخول لحساب موقوف' : 'محاولة دخول فاشلة',
-                    domain: 'المصادقة والجلسات',
-                    documentRef: username.trim() || undefined,
-                    status: result.reasonCode === 'disabled' ? 'مرفوض_صلاحيات' : 'تنبيه',
-                    details: result.error || 'فشل التحقق من بيانات الدخول',
-                });
-                setError(result.error || 'اسم المستخدم أو كلمة المرور غير صحيحة');
-            }
+            throw new Error('UNSUPPORTED_STORAGE_MODE');
         } catch (err) {
             const code = err instanceof Error ? err.message : '';
             const messages: Record<string, string> = {
@@ -307,7 +261,7 @@ const Login: React.FC<LoginProps> = ({
                 )}
 
                 <div className="pt-2 text-center text-[11px] text-gray-500">
-                    {MODE_LABELS[storageMode]}
+                    {describeStorageMode(storageMode)}
                 </div>
             </div>
         </div>

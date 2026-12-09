@@ -1,20 +1,19 @@
 # نظام إدارة المخازن والمحاسبة
 
-تطبيق إدارة مخازن ومحاسبة يعمل كواجهة ويب أو كتطبيق سطح مكتب Electron. يستخدم SQLite افتراضيًا لتطبيق سطح المكتب والتشغيل المحلي، ويدعم PostgreSQL كقاعدة بيانات إنتاجية عبر `DATABASE_URL` مع نفس واجهة التخزين والتحقق المحاسبي.
+تطبيق إدارة مخازن ومحاسبة يعمل كواجهة ويب أو كتطبيق سطح مكتب Electron، ويستخدم PostgreSQL حصريًا عبر `DATABASE_URL` أو متغيرات `PG*`. لا يدعم التطبيق SQLite أو التخزين المحلي البديل.
 
 ## المتطلبات والتشغيل
 
 - Node.js 22 أو أحدث وnpm.
-- Python 3 وVisual Studio Build Tools مع حمل عمل C++ لبناء اعتماد SQLite الأصلي عند الحاجة.
 - ثبّت الاعتماديات المتطابقة مع ملف القفل باستخدام `npm ci`.
 - يعتمد تصدير Excel على SheetJS CE 0.20.3 من tarball الرسمي؛ سجل npm العام لـ `xlsx` قديم ومعرّض لثغرات معلنة.
-- شغّل `npm run dev` للتطوير، أو `npm test` للاختبارات، أو `npm run lint` لفحص TypeScript.
-- تُحفظ قاعدة بيانات تطبيق سطح المكتب في مجلد بيانات المستخدم الخاص بـ Electron، وليس بجوار ملفات البرنامج. يمكن لخادم الويب استخدام `ERP_DB_PATH` لتحديد مسار قاعدة البيانات.
+- شغّل `npm run dev` للتطوير، أو `npm test` للاختبارات، أو `npm run lint` لفحص TypeScript. اختبارات التكامل مع PostgreSQL اختيارية: استخدم قاعدتين فارغتين منفصلتين باسم ينتهي بـ`auth_test` و`ai_test` عبر `ERP_TEST_AUTH_DATABASE_URL` و`ERP_TEST_AI_DATABASE_URL`؛ تتخطى الاختبارات نفسها تلقائيًا دونها.
+- تُحفظ البيانات في PostgreSQL؛ اضبط `DATABASE_URL` في بيئة الخادم وElectron. عند تعذر الاتصال، يعرض التطبيق خطأ اتصال ولا ينتقل إلى تخزين محلي.
 - عند تشغيل تطبيق سطح المكتب، تُكبّر النافذة تلقائيًا. خيار «تذكّرني» يحفظ جلسة مشفّرة بحماية نظام التشغيل لمدة ٣٠ يومًا؛ لا تُحفظ كلمة المرور، ويؤدي تسجيل الخروج أو تغيير كلمة المرور إلى إبطال الاستعادة التلقائية.
 
 ## قاعدة بيانات مركزية على الشبكة المحلية (LAN)
 
-يمكن تشغيل خادم واحد وقاعدة SQLite واحدة على جهاز مركزي، ثم فتح عنوانه من متصفحات أجهزة الشبكة. يتواصل العملاء مع الخادم عبر API المصادقة والصلاحيات؛ **لا تضع ملف SQLite على مجلد مشترك ولا تفتحه مباشرة من عدة أجهزة**. يبقى التشغيل المحلي على `127.0.0.1` هو الافتراضي.
+يمكن تشغيل خادم واحد وقاعدة PostgreSQL واحدة على جهاز مركزي، ثم فتح عنوانه من متصفحات أجهزة الشبكة أو ربط تطبيق Electron بالخادم نفسه عبر `DATABASE_URL`. يتواصل العملاء عبر API المصادقة والصلاحيات. يبقى الخادم محليًا على `127.0.0.1` افتراضيًا.
 
 على جهاز الخادم، جهّز `SESSION_SECRET` ثابتًا وعشوائيًا لا يقل عن ٣٢ بايت، واحفظه في متغير بيئة محمي ليظل نفسه بعد إعادة التشغيل. ثم شغّل من PowerShell:
 
@@ -42,31 +41,13 @@ docker compose exec app node scripts/docker-setup-admin.mjs
 
 تُحفظ قاعدة البيانات ومفتاح تشفير الإعدادات في Docker named volume باسم `erp_data`، وتبقى بعد `docker compose down` أو إعادة بناء الصورة. **لا تستخدم `docker compose down -v`** إلا إذا كنت تقصد حذف بيانات النظام نهائيًا. الـ volume ليس نسخة احتياطية؛ صدّر النسخ الاحتياطية من واجهة النظام واحفظها خارج جهاز الخادم. حدّث الصورة باستخدام `docker compose up --build -d`، وتحقق من الصحة عبر `docker compose ps`.
 
-> **PostgreSQL في Docker:** `compose.yaml` يشغّل خدمة `postgres` (PostgreSQL 17) تلقائيًا، وتُخزن بياناتها في volume `erp_pgdata`. كلمة المرور تُقرأ من `POSTGRES_PASSWORD` في `.env` (يولّدها `scripts/init-docker-env.ps1`). يمكن الرجوع إلى SQLite مؤقتًا بتعيين `ERP_DB_BACKEND=sqlite`. راجع القسم التالي قبل ترحيل بيانات قائمة.
-
-### الترقية من SQLite إلى PostgreSQL
-
-المحرّكان يشتركان في نفس مفاتيح التخزين والتحقق من القيود المحاسبية وقواعد العمل، لذا الترقية نسخ منطقي كامل:
-
-1. أوقف الكتابة على النظام وخذ نسخة احتياطية من SQLite (واجهة النسخ أو `npm run backup:now`).
-2. جهّز PostgreSQL وخزّن نفس `SETTINGS_ENCRYPTION_KEY` أو ملف `.erp_secrets.key` المستخدم سابقًا؛ بدونه لا يمكن فك تشفير مفتاح Gemini بعد الترحيل.
-3. راجع ما سيُنقل دون كتابة:
-   ```powershell
-   $env:DATABASE_URL = 'postgresql://erp:password@localhost:5432/erp'
-   node scripts/migrate-sqlite-to-postgres.mjs --source .\data\erp_database.sqlite --dry-run
-   ```
-4. نفّذ الترحيل. يرفض السكربت قاعدة هدف غير فارغة إلا مع `--force` (بعد أخذ نسخة):
-   ```powershell
-   node scripts/migrate-sqlite-to-postgres.mjs --source .\data\erp_database.sqlite
-   ```
-5. شغّل الخادم بـ`ERP_DB_BACKEND=postgres` و`DATABASE_URL`؛ سيُنشئ الجداول تلقائيًا، ويُنشئ نسخًا احتياطية بصيغة JSON (`.json`) بدل ملف SQLite. تحقق من `GET /health` و`GET /api/storage/stats` ومن رصيد المخزون والقيود.
-6. للرجوع: أوقف الخادم، وأعد `ERP_DB_BACKEND=sqlite` مع ملف SQLite السابق. لا تعمل النسختان في وقت واحد على نفس البيانات.
+> **PostgreSQL في Docker:** `compose.yaml` يشغّل خدمة `postgres` (PostgreSQL 17) تلقائيًا، وتُخزن بياناتها في volume `erp_pgdata`. كلمة المرور تُقرأ من `POSTGRES_PASSWORD` في `.env` (يولّدها `scripts/init-docker-env.ps1`). يتطلب التشغيل قاعدة PostgreSQL قابلة للاتصال؛ لا يستورد التطبيق ملفات قواعد بيانات قديمة تلقائيًا.
 
 جلسات الدخول لا تُنقل؛ سجّل الدخول من جديد بعد الترقية. في `docker-compose.prod.yml` يُبنى `DATABASE_URL` تلقائيًا من `POSTGRES_USER` و`POSTGRES_PASSWORD` و`POSTGRES_DB`، ولا يُنشر منفذ PostgreSQL على المضيف.
 
 ### النسخ الاحتياطي المجدول والمراقبة
 
-- الخادم ينشئ نسخة احتياطية متسقة كل 24 ساعة افتراضيًا (`ERP_BACKUP_ENABLED`, `ERP_BACKUP_INTERVAL_HOURS`, `ERP_BACKUP_RETENTION`) مع بصمة SHA-256، ويحتفظ بآخر 30 نسخة. الصيغة هي ملف SQLite ثنائي مع SQLite، وملف JSON منطقي (يشمل الأسرار المشفرة) مع PostgreSQL.
+- الخادم ينشئ نسخة احتياطية متسقة كل 24 ساعة افتراضيًا (`ERP_BACKUP_ENABLED`, `ERP_BACKUP_INTERVAL_HOURS`, `ERP_BACKUP_RETENTION`) مع بصمة SHA-256، ويحتفظ بآخر 30 نسخة بصيغة JSON منطقية (تشمل الأسرار المشفرة).
 - اضبط `ERP_BACKUP_REMOTE_DIR` (أو `ERP_BACKUP_REMOTE_PATH` في Docker) إلى NAS أو قرص خارجي أو مجلد سحابي؛ النسخة على نفس قرص الخادم لا تحمي من تعطل القرص.
 - لنسخة فورية أو جدولة خارجية عبر cron أو Task Scheduler: `npm run backup:now`.
 - `GET /health` يعيد 200 فقط إذا كانت قاعدة البيانات قابلة للاستعلام، و`GET /metrics` يعرض مقاييس Prometheus محمية بـ`METRICS_TOKEN`.
@@ -108,7 +89,7 @@ docker compose exec app node scripts/docker-setup-admin.mjs
 
 ## بناء توزيعة Windows
 
-يتطلب بناء Windows x64 استخدام Windows، وNode.js 22 أو أحدث، ومتطلبات بناء SQLite الأصلية أعلاه. يتوفر التصميم المتجهي في `build/icon.svg`، ويولّد سكربت Windows نسختي PNG وICO من التصميم نفسه. عند تعديل الشعار، حدّث المصدر والسكربت معًا ثم أعد التوليد:
+يتطلب بناء Windows x64 استخدام Windows وNode.js 22 أو أحدث. يتوفر التصميم المتجهي في `build/icon.svg`، ويولّد سكربت Windows نسختي PNG وICO من التصميم نفسه. عند تعديل الشعار، حدّث المصدر والسكربت معًا ثم أعد التوليد:
 
 ```powershell
 .\scripts\generate-windows-icons.ps1

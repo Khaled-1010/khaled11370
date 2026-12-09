@@ -2,39 +2,48 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 
-const { initSqliteDatabase } = require('../db/sqliteEngine.cjs');
 const {
     computePartyBalances,
+    validateBusinessState,
     validateInvoiceFields,
+    validatePartyCredit,
     validateStockNonNegative,
 } = require('../utils/businessRules.cjs');
-
-function makeEngine() {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'erp-business-rules-'));
-    const engine = initSqliteDatabase(path.join(dir, 'erp.sqlite'));
-    return { dir, engine };
-}
 
 function item(id, stock) {
     return { id, name: id, stock };
 }
 
-test('pure stock rule only blocks new or deeper negative quantities', () => {
+function emptyState() {
+    return {
+        erp_warehouses: [],
+        erp_items: [],
+        erp_transactions: [],
+        erp_customers: [],
+        erp_suppliers: [],
+        erp_sales_invoices: [],
+        erp_purchase_invoices: [],
+        erp_vouchers: [],
+        erp_accounts: [],
+        erp_journal_entries: [],
+        erp_roles: [],
+        erp_users: [],
+        erp_stocktaking_drafts: [],
+    };
+}
+
+test('stock validation only blocks new or deeper negative quantities', () => {
     const previous = [item('a', { w1: 5 })];
     assert.equal(validateStockNonNegative(previous, [item('a', { w1: 2 })]).ok, true);
     assert.equal(validateStockNonNegative(previous, [item('a', { w1: -1 })]).code, 'NEGATIVE_STOCK');
 
-    // A legacy negative value may stay as-is but may not decrease further.
     const legacy = [item('b', { w1: -2 })];
     assert.equal(validateStockNonNegative(legacy, [item('b', { w1: -2 })]).ok, true);
     assert.equal(validateStockNonNegative(legacy, [item('b', { w1: -3 })]).code, 'NEGATIVE_STOCK');
 });
 
-test('pure invoice rule rejects negative totals and overpayment but allows empty line items', () => {
+test('invoice validation rejects negative totals and overpayment but allows empty line items', () => {
     assert.equal(validateInvoiceFields({ id: 'S-1', total: 10, customerId: 'c1', items: [] }, 'sales').ok, true);
     assert.equal(
         validateInvoiceFields({ id: 'S-2', total: -1, customerId: 'c1' }, 'sales').code,
@@ -50,86 +59,200 @@ test('pure invoice rule rejects negative totals and overpayment but allows empty
     );
 });
 
+test('new relationship violations are rejected while unchanged legacy references are tolerated', () => {
+    const previous = emptyState();
+    const invoice = {
+        id: 'S-1',
+        customerId: 'missing-customer',
+        warehouseId: 'missing-warehouse',
+        total: 10,
+        items: [{ itemId: 'missing-item', quantity: 1, unitPrice: 10 }],
+    };
+    const created = { ...previous, erp_sales_invoices: [invoice] };
+    assert.equal(
+        validateBusinessState(previous, created, ['erp_sales_invoices']).code,
+        'MISSING_CUSTOMER_REFERENCE'
+    );
+
+    const legacy = { ...created, erp_warehouses: [{ id: 'new-warehouse' }] };
+    assert.equal(validateBusinessState(created, legacy, ['erp_warehouses']).ok, true);
+});
+
+test('deleting a customer referenced by an invoice is rejected', () => {
+    const previous = {
+        ...emptyState(),
+        erp_customers: [{ id: 'c1', name: 'C1' }],
+        erp_sales_invoices: [{ id: 'S-1', customerId: 'c1', total: 10, items: [] }],
+    };
+    const next = { ...previous, erp_customers: [] };
+    assert.equal(
+        validateBusinessState(previous, next, ['erp_customers']).code,
+        'MISSING_CUSTOMER_REFERENCE'
+    );
+});
+
 test('party balances isolate each customer and subtract linked vouchers', () => {
     const customers = [{ id: 'c1' }, { id: 'c2' }];
     const invoices = [
         { id: 'S1', customerId: 'c1', total: 100, paidAmount: 0 },
         { id: 'S2', customerId: 'c2', total: 50, paidAmount: 50, status: 'مدفوعة' },
     ];
-    const vouchers = [
-        { id: 'V1', customerId: 'c1', type: 'دفعة عميل', amount: 30 },
-    ];
+    const vouchers = [{ id: 'V1', customerId: 'c1', type: 'دفعة عميل', amount: 30 }];
     const balances = computePartyBalances(customers, invoices, vouchers, 'customerId');
     assert.equal(balances.get('c1'), 70);
     assert.equal(balances.get('c2'), 0);
 });
 
-test('SQLite rejects negative stock writes and keeps the previous value', () => {
-    const { dir, engine } = makeEngine();
-    try {
-        engine.setItem('erp_items', [item('a', { w1: 5 })]);
-        assert.throws(
-            () => engine.setItem('erp_items', [item('a', { w1: -1 })]),
-            (error) => error.code === 'NEGATIVE_STOCK'
-        );
-        assert.deepEqual(engine.getItem('erp_items').value, [item('a', { w1: 5 })]);
-        engine.setItem('erp_items', [item('a', { w1: 0 })]);
-        assert.deepEqual(engine.getItem('erp_items').value, [item('a', { w1: 0 })]);
-    } finally {
-        engine.checkpointAndClose();
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
+test('credit limit validation permits settlement but rejects increasing an excessive balance', () => {
+    const previousState = {
+        erp_customers: [{ id: 'c1', creditLimit: 100 }],
+        erp_sales_invoices: [{ id: 'S-1', customerId: 'c1', total: 120, items: [] }],
+        erp_vouchers: [],
+    };
+    const settledState = {
+        ...previousState,
+        erp_vouchers: [{ id: 'V-1', customerId: 'c1', type: 'دفعة عميل', amount: 30 }],
+    };
+    assert.equal(validatePartyCredit(previousState, settledState, {
+        partiesKey: 'erp_customers',
+        invoicesKey: 'erp_sales_invoices',
+        invoicePartyKey: 'customerId',
+        partyLabel: 'العميل',
+    }).ok, true);
+
+    const increasedState = {
+        ...settledState,
+        erp_sales_invoices: [
+            ...settledState.erp_sales_invoices,
+            { id: 'S-2', customerId: 'c1', total: 20, items: [] },
+        ],
+    };
+    assert.equal(validatePartyCredit(settledState, increasedState, {
+        partiesKey: 'erp_customers',
+        invoicesKey: 'erp_sales_invoices',
+        invoicePartyKey: 'customerId',
+        partyLabel: 'العميل',
+    }).code, 'CREDIT_LIMIT_EXCEEDED');
 });
 
-test('SQLite enforces a customer credit limit on writes but allows settlement', () => {
-    const { dir, engine } = makeEngine();
-    try {
-        engine.setItem('erp_customers', [{ id: 'c1', name: 'C1', creditLimit: 100 }]);
-        engine.setItem('erp_sales_invoices', []);
-        const invoice = {
-            id: 'SINV-1',
-            customerId: 'c1',
-            total: 150,
-            items: [],
-        };
-        assert.throws(
-            () => engine.setItem('erp_sales_invoices', [invoice]),
-            (error) => error.code === 'CREDIT_LIMIT_EXCEEDED'
-        );
-        assert.deepEqual(engine.getItem('erp_sales_invoices').value, []);
+test('invoice total must match its line items, discount, tax, and expenses', () => {
+    const previous = emptyState();
+    const next = {
+        ...previous,
+        erp_customers: [{ id: 'c1' }],
+        erp_items: [{ id: 'i1', name: 'i1', stock: {} }],
+        erp_sales_invoices: [
+            {
+                id: 'S-1',
+                customerId: 'c1',
+                items: [{ itemId: 'i1', quantity: 100, unitPrice: 40 }],
+                subtotal: 4000,
+                discount: 50,
+                taxRate: 14,
+                taxAmount: 553,
+                extraExpenses: [{ amount: 10 }],
+                total: 4513,
+            },
+        ],
+    };
+    // Existing valid invoice (matches the legacy backup shape) is accepted.
+    assert.equal(validateBusinessState(previous, next, ['erp_sales_invoices']).ok, true);
 
-        engine.setItem('erp_sales_invoices', [{ ...invoice, total: 90 }]);
-        // Adding a payment voucher lowers the balance and must be accepted.
-        engine.setItem('erp_vouchers', [
-            { id: 'V1', customerId: 'c1', type: 'دفعة عميل', amount: 20 },
-        ]);
-        assert.equal(engine.getItem('erp_vouchers').value.length, 1);
-    } finally {
-        engine.checkpointAndClose();
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
+    const tampered = {
+        ...next,
+        erp_sales_invoices: [{ ...next.erp_sales_invoices[0], total: 4000 }],
+    };
+    assert.equal(
+        validateBusinessState(next, tampered, ['erp_sales_invoices']).code,
+        'INVOICE_TOTAL_MISMATCH'
+    );
 });
 
-test('SQLite rejects an overpaid invoice inside a batch atomically', () => {
-    const { dir, engine } = makeEngine();
-    try {
-        engine.setItem('erp_customers', [{ id: 'c1', name: 'C1' }]);
-        engine.setItem('erp_sales_invoices', []);
-        const before = engine.getItem('erp_sales_invoices').revision;
-        assert.throws(
-            () => engine.setBatch(
-                {
-                    erp_sales_invoices: [
-                        { id: 'SINV-2', customerId: 'c1', total: 10, paidAmount: 11, items: [] },
-                    ],
-                },
-                { erp_sales_invoices: before }
-            ),
-            (error) => error.code === 'INVOICE_OVERPAID'
-        );
-        assert.deepEqual(engine.getItem('erp_sales_invoices').value, []);
-    } finally {
-        engine.checkpointAndClose();
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
+test('a newly introduced duplicate identifier is rejected', () => {
+    const previous = {
+        ...emptyState(),
+        erp_customers: [{ id: 'c1' }],
+        erp_sales_invoices: [{ id: 'S-1', customerId: 'c1', items: [], total: 10 }],
+    };
+    const next = {
+        ...previous,
+        erp_sales_invoices: [
+            { id: 'S-1', customerId: 'c1', items: [], total: 10 },
+            { id: 'S-1', customerId: 'c1', items: [], total: 20 },
+        ],
+    };
+    assert.equal(
+        validateBusinessState(previous, next, ['erp_sales_invoices']).code,
+        'DUPLICATE_ID'
+    );
+});
+
+test('vouchers and journal entries cannot reference missing accounts', () => {
+    const previous = emptyState();
+
+    const withVoucher = {
+        ...previous,
+        erp_vouchers: [{ id: 'V-1', fromAccountId: 'missing-account' }],
+    };
+    assert.equal(
+        validateBusinessState(previous, withVoucher, ['erp_vouchers']).code,
+        'MISSING_ACCOUNT_REFERENCE'
+    );
+
+    const withJournal = {
+        ...previous,
+        erp_journal_entries: [{ id: 'J-1', lines: [{ accountId: 'missing-account', debit: 10 }] }],
+    };
+    assert.equal(
+        validateBusinessState(previous, withJournal, ['erp_journal_entries']).code,
+        'MISSING_ACCOUNT_REFERENCE'
+    );
+});
+
+test('stocktaking drafts cannot reference missing warehouses or items', () => {
+    const previous = emptyState();
+    const withMissingWarehouse = {
+        ...previous,
+        erp_stocktaking_drafts: [{ id: 'D-1', warehouseId: 'missing-warehouse', lines: [] }],
+    };
+    assert.equal(
+        validateBusinessState(previous, withMissingWarehouse, ['erp_stocktaking_drafts']).code,
+        'MISSING_WAREHOUSE_REFERENCE'
+    );
+
+    const withMissingItem = {
+        ...previous,
+        erp_stocktaking_drafts: [{ id: 'D-1', lines: [{ itemId: 'missing-item' }] }],
+    };
+    assert.equal(
+        validateBusinessState(previous, withMissingItem, ['erp_stocktaking_drafts']).code,
+        'MISSING_ITEM_REFERENCE'
+    );
+});
+
+test('users cannot adopt an unknown role, but built-in roles always resolve', () => {
+    const previous = emptyState();
+    const withUnknownRole = {
+        ...previous,
+        erp_users: [{ id: 'u1', username: 'u1', roleId: 'ghost-role' }],
+    };
+    assert.equal(
+        validateBusinessState(previous, withUnknownRole, ['erp_users']).code,
+        'MISSING_ROLE_REFERENCE'
+    );
+
+    const withBuiltInRole = {
+        ...previous,
+        erp_users: [{ id: 'u1', username: 'u1', roleId: 'admin' }],
+    };
+    assert.equal(validateBusinessState(previous, withBuiltInRole, ['erp_users']).ok, true);
+});
+
+test('legacy broken references stay tolerated while unrelated stores change', () => {
+    const legacy = {
+        ...emptyState(),
+        erp_vouchers: [{ id: 'V-1', fromAccountId: 'missing-account' }],
+    };
+    const next = { ...legacy, erp_items: [{ id: 'i1', name: 'i1', stock: {} }] };
+    assert.equal(validateBusinessState(legacy, next, ['erp_items']).ok, true);
 });

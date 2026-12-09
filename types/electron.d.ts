@@ -2,12 +2,12 @@ import type { Role, User } from '../types.ts';
 
 export interface ElectronDbStats {
     ok: boolean;
-    engine: 'better-sqlite3';
+    engine: 'postgres';
     dbPath: string;
     sizeBytes: number;
     walSizeBytes: number;
     journalMode: string;
-    integrityOk: boolean;
+    integrityOk: boolean | null;
     integrityStatus: string;
     storeKeysCount: number;
     totalRows: number;
@@ -42,45 +42,81 @@ export interface ElectronStorageBridge {
     platform: string;
     ping: () => Promise<{
         ok: boolean;
-        engine: 'better-sqlite3';
+        engine: 'postgres';
         journalMode: string;
     }>;
     loadAll: () => Promise<{
         ok: boolean;
-        engine: 'better-sqlite3';
+        engine: 'postgres';
         dbPath: string;
         sizeBytes: number;
         stores: Record<string, unknown>;
         updatedAtByKey: Record<string, string>;
+        revisionByKey: Record<string, number>;
         sessionContext?: {
             user: Omit<User, 'passwordHash'>;
             role: Role | null;
         };
     }>;
-    getItem: (key: string) => Promise<{ ok: boolean; found: boolean; value: unknown; updatedAt?: string }>;
+    getItem: (key: string) => Promise<{
+        ok: boolean;
+        found: boolean;
+        value: unknown;
+        updatedAt?: string;
+        revision?: number;
+    }>;
     setItem: (
         key: string,
         value: unknown
-    ) => Promise<{ ok: boolean; key: string; updatedAt: string; recordCount: number }>;
-    setBatch: (entries: Record<string, unknown>) => Promise<{ ok: boolean; count: number; updatedAt: string }>;
-    removeItem: (key: string) => Promise<{ ok: boolean; key: string }>;
+    ) => Promise<{ ok: boolean; key: string; updatedAt: string; recordCount: number; revision: number }>;
+    setBatch: (
+        entries: Record<string, unknown>,
+        expectedRevisions?: Record<string, number>
+    ) => Promise<{
+        ok: boolean;
+        code?: string;
+        key?: string;
+        count?: number;
+        updatedAt?: string;
+        revisions?: Record<string, number>;
+        error?: string;
+        details?: unknown;
+        permanent?: boolean;
+    }>;
+    removeItem: (key: string, expectedRevision?: number) => Promise<{
+        ok: boolean;
+        key?: string;
+        code?: string;
+        error?: string;
+        details?: unknown;
+        permanent?: boolean;
+    }>;
     migrateFromLegacy: (
         entries: Record<string, unknown>
-    ) => Promise<{ ok: boolean; importedCount: number; migratedAt?: string }>;
+    ) => Promise<{
+        ok: boolean;
+        importedCount: number;
+        migratedAt?: string;
+        code?: string;
+        error?: string;
+        details?: unknown;
+        permanent?: boolean;
+    }>;
     getStats: () => Promise<ElectronDbStats>;
     verifyIntegrity: () => Promise<{ ok: boolean; status: string }>;
-    exportSqliteFile: (suggestedName?: string) => Promise<{
+    exportBackupFile: (suggestedName?: string) => Promise<{
         ok: boolean;
         canceled?: boolean;
         filePath?: string;
         fileName?: string;
         sizeBytes?: number;
     }>;
-    importSqliteFile: () => Promise<{
+    importBackupFile: () => Promise<{
         ok: boolean;
         canceled?: boolean;
         importedKeys?: number;
         stores?: Record<string, unknown>;
+        revisionByKey?: Record<string, number>;
         fileName?: string;
     }>;
 }

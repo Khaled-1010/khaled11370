@@ -83,7 +83,7 @@ export async function fetchAiIntegrationStatus(): Promise<AiIntegrationStatus> {
             throw cleanClientAiError(err, 'تعذر قراءة حالة إعدادات الذكاء الاصطناعي');
         }
     }
-    if (getStorageBackendMode() === 'node-sqlite') {
+    if (getStorageBackendMode() === 'server-api') {
         try {
             const response = await fetchAiWithTimeout('/api/settings/ai-config', {
                 method: 'GET',
@@ -124,7 +124,7 @@ export async function saveEncryptedGeminiApiKey(apiKey: string): Promise<AiInteg
             throw cleanClientAiError(err, 'تعذر تشفير وحفظ مفتاح Gemini API');
         }
     }
-    if (getStorageBackendMode() === 'node-sqlite') {
+    if (getStorageBackendMode() === 'server-api') {
         try {
             const response = await fetchAiWithTimeout('/api/settings/ai-key', {
                 method: 'POST',
@@ -153,7 +153,7 @@ export async function deleteEncryptedGeminiApiKey(): Promise<AiIntegrationStatus
             throw cleanClientAiError(err, 'تعذر حذف المفتاح المشفر');
         }
     }
-    if (getStorageBackendMode() === 'node-sqlite') {
+    if (getStorageBackendMode() === 'server-api') {
         try {
             const response = await fetchAiWithTimeout('/api/settings/ai-key', {
                 method: 'DELETE',
@@ -182,7 +182,7 @@ export async function testGeminiConnection(apiKey?: string): Promise<AiConnectio
             throw cleanClientAiError(err, 'فشل اختبار الاتصال بنموذج Gemini');
         }
     }
-    if (getStorageBackendMode() === 'node-sqlite') {
+    if (getStorageBackendMode() === 'server-api') {
         try {
             const response = await fetchAiWithTimeout('/api/gemini/test', {
                 method: 'POST',

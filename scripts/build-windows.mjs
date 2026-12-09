@@ -145,17 +145,6 @@ function main() {
     throw new Error('ملف الأيقونة build/icon.png غير موجود.');
   }
 
-  const winPrebuildPath = path.join(ROOT_DIR, 'node_modules', 'better-sqlite3', 'prebuilds', 'win32-x64.node');
-  if (!fs.existsSync(winPrebuildPath)) {
-    throw new Error('ملف الإضافة الأصلية للويندوز better-sqlite3/prebuilds/win32-x64.node غير موجود. أعد تشغيل npm ci.');
-  }
-
-  const sqliteBuildDir = path.join(ROOT_DIR, 'node_modules', 'better-sqlite3', 'build');
-  if (fs.existsSync(sqliteBuildDir)) {
-    fs.rmSync(sqliteBuildDir, { recursive: true, force: true });
-    console.log('  • تم تنظيف بقايا build/ المؤقتة داخل better-sqlite3 لضمان استخدام win32-x64.node.');
-  }
-
   const tscBin = path.join(ROOT_DIR, 'node_modules', 'typescript', 'bin', 'tsc');
   const viteBin = path.join(ROOT_DIR, 'node_modules', 'vite', 'bin', 'vite.js');
   const builderBin = path.join(ROOT_DIR, 'node_modules', 'electron-builder', 'cli.js');
@@ -219,7 +208,6 @@ function main() {
   const expectedFiles = [
     path.join(winUnpackedDir, exeName),
     path.join(winUnpackedDir, 'resources', 'app.asar'),
-    path.join(winUnpackedDir, 'resources', 'app.asar.unpacked', 'node_modules', 'better-sqlite3', 'prebuilds', 'win32-x64.node'),
   ];
 
   for (const filePath of expectedFiles) {

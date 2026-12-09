@@ -7,7 +7,9 @@ const { app, BrowserWindow, Menu, dialog, ipcMain, safeStorage } = require('elec
 const { autoUpdater } = require('electron-updater');
 const { fileURLToPath } = require('node:url');
 const { GoogleGenAI } = require('@google/genai');
-const { initSqliteDatabase } = require('../db/sqliteEngine.cjs');
+const { createStorageEngine } = require('../db/storageEngine.cjs');
+const { loadEnvFile } = require('../utils/envLoader.cjs');
+loadEnvFile({ cwd: path.join(__dirname, '..') });
 const { sendOrPreviewReorderEmail } = require('../utils/reorderEmailService.cjs');
 const {
     formatGeminiErrorMessage,
@@ -35,8 +37,8 @@ const CHANNELS = Object.freeze({
     MIGRATE_LEGACY: 'erp-db:migrate-legacy',
     STATS: 'erp-db:stats',
     VERIFY_INTEGRITY: 'erp-db:verify-integrity',
-    EXPORT_SQLITE: 'erp-db:export-sqlite-file',
-    IMPORT_SQLITE: 'erp-db:import-sqlite-file',
+    EXPORT_BACKUP: 'erp-db:export-backup-file',
+    IMPORT_BACKUP: 'erp-db:import-backup-file',
 });
 
 const AI_CHANNELS = Object.freeze({
@@ -185,9 +187,9 @@ function isAccountLocked(user) {
     return { locked: true, lockedUntil: user.lockedUntil };
 }
 
-function recordFailedLoginToDb(username) {
+async function recordFailedLoginToDb(username) {
     const engine = getDbEngine();
-    const stored = engine.getItem('erp_users');
+    const stored = await engine.getItem('erp_users');
     if (!stored.found || !Array.isArray(stored.value)) return;
     const users = stored.value;
     const matched = users.find((u) => (u.username || u.id).trim().toLowerCase() === username.trim().toLowerCase());
@@ -204,12 +206,12 @@ function recordFailedLoginToDb(username) {
         }
         return u;
     });
-    engine.setItem('erp_users', updatedUsers);
+    await engine.setItem('erp_users', updatedUsers);
 }
 
-function resetFailedLoginAttempts(userId) {
+async function resetFailedLoginAttempts(userId) {
     const engine = getDbEngine();
-    const stored = engine.getItem('erp_users');
+    const stored = await engine.getItem('erp_users');
     if (!stored.found || !Array.isArray(stored.value)) return;
     const users = stored.value;
     const updatedUsers = users.map((u) => {
@@ -218,7 +220,7 @@ function resetFailedLoginAttempts(userId) {
         }
         return u;
     });
-    engine.setItem('erp_users', updatedUsers);
+    await engine.setItem('erp_users', updatedUsers);
 }
 
 let mainWindow = null;
@@ -227,12 +229,14 @@ let authSessionUserId = null;
 const loginAttempts = new Map();
 
 function getDbEngine() {
-    if (!dbEngine) {
-        const userDataDir = app.getPath('userData');
-        const dbFilePath = path.resolve(userDataDir, 'data', 'erp_database.sqlite');
-        dbEngine = initSqliteDatabase(dbFilePath);
-    }
+    if (!dbEngine) throw new Error('STORAGE_ENGINE_NOT_INITIALIZED');
     return dbEngine;
+}
+
+async function initializeDbEngine() {
+    const userDataDir = app.getPath('userData');
+    dbEngine = await createStorageEngine({ dataDir: path.resolve(userDataDir, 'data') });
+    console.log(`[db] backend=postgres target=${dbEngine.dbPath}`);
 }
 
 function updateRememberedSession(user, rememberMe) {
@@ -247,14 +251,15 @@ function updateRememberedSession(user, rememberMe) {
     }
 }
 
-function restoreRememberedSession() {
+async function restoreRememberedSession() {
     const remembered = readRememberedSession({
         filePath: REMEMBERED_SESSION_FILE,
         safeStorage,
     });
     if (!remembered) return;
 
-    const user = getAuthUsers().find((entry) => entry.id === remembered.userId && entry.isActive !== false);
+    const users = await getAuthUsers();
+    const user = users.find((entry) => entry.id === remembered.userId && entry.isActive !== false);
     if (!user?.passwordHash || credentialFingerprint(user.passwordHash) !== remembered.credentialFingerprint) {
         clearRememberedSession(REMEMBERED_SESSION_FILE);
         return;
@@ -262,22 +267,23 @@ function restoreRememberedSession() {
     authSessionUserId = user.id;
 }
 
-function getAuthUsers() {
-    const stored = getDbEngine().getItem('erp_users');
+async function getAuthUsers() {
+    const stored = await getDbEngine().getItem('erp_users');
     return stored.found && Array.isArray(stored.value) && stored.value.length > 0
         ? stored.value
         : [DEFAULT_ADMIN_USER];
 }
 
-function getAuthRoles() {
-    const stored = getDbEngine().getItem('erp_roles');
+async function getAuthRoles() {
+    const stored = await getDbEngine().getItem('erp_roles');
     return stored.found && Array.isArray(stored.value) && stored.value.length > 0
         ? stored.value
         : [DEFAULT_ADMIN_ROLE];
 }
 
-function getAuthRoleForUser(user) {
-    return getAuthRoles().find((entry) => entry.id === user?.roleId) || null;
+async function getAuthRoleForUser(user) {
+    const roles = await getAuthRoles();
+    return roles.find((entry) => entry.id === user?.roleId) || null;
 }
 
 function withoutPasswordHash(user) {
@@ -286,9 +292,9 @@ function withoutPasswordHash(user) {
     return safeUser;
 }
 
-function hasPermission(user, permission) {
+async function hasPermission(user, permission) {
     if (!user || user.isActive === false) return false;
-    const roles = getAuthRoles();
+    const roles = await getAuthRoles();
     const role = roles.find((entry) => entry.id === user.roleId);
     const permissions = new Set(role && Array.isArray(role.permissions) ? role.permissions : []);
     for (const permission of Array.isArray(user.extraPermissions) ? user.extraPermissions : []) {
@@ -300,13 +306,17 @@ function hasPermission(user, permission) {
     return permissions.has(permission);
 }
 
-function hasAnyPermission(user, permissions) {
-    return permissions.some((permission) => hasPermission(user, permission));
+async function hasAnyPermission(user, permissions) {
+    for (const permission of permissions) {
+        if (await hasPermission(user, permission)) return true;
+    }
+    return false;
 }
 
-function getActiveAuthUser() {
+async function getActiveAuthUser() {
     if (!authSessionUserId) return null;
-    const user = getAuthUsers().find((entry) => entry.id === authSessionUserId);
+    const users = await getAuthUsers();
+    const user = users.find((entry) => entry.id === authSessionUserId);
     if (!user || user.isActive === false) {
         authSessionUserId = null;
         return null;
@@ -314,16 +324,16 @@ function getActiveAuthUser() {
     return user;
 }
 
-function assertAuthenticated(event) {
+async function assertAuthenticated(event) {
     assertTrustedSender(event);
-    const user = getActiveAuthUser();
+    const user = await getActiveAuthUser();
     if (!user) throw new Error('AUTHENTICATION_REQUIRED');
     return user;
 }
 
-function assertPermission(event, permissions) {
-    const user = assertAuthenticated(event);
-    if (!hasAnyPermission(user, permissions)) throw new Error('PERMISSION_DENIED');
+async function assertPermission(event, permissions) {
+    const user = await assertAuthenticated(event);
+    if (!(await hasAnyPermission(user, permissions))) throw new Error('PERMISSION_DENIED');
     return user;
 }
 
@@ -331,9 +341,9 @@ function isSecuritySensitiveStoreKey(key) {
     return key === 'erp_users' || key === 'erp_roles' || key === 'erp_audit_logs';
 }
 
-function preservePasswordHashes(key, value) {
+async function preservePasswordHashes(key, value) {
     if (key !== 'erp_users' || !Array.isArray(value)) return value;
-    const stored = getDbEngine().getItem('erp_users');
+    const stored = await getDbEngine().getItem('erp_users');
     const existing = stored.found && Array.isArray(stored.value) ? stored.value : [];
     return value.map((entry) => {
         if (!entry || typeof entry !== 'object') return entry;
@@ -348,18 +358,18 @@ function preservePasswordHashes(key, value) {
     });
 }
 
-function canAccessStore(user, key) {
+async function canAccessStore(user, key) {
     if (SESSION_ONLY_KEYS.has(key)) return true;
     if (isSecuritySensitiveStoreKey(key)) return hasPermission(user, 'manage_users');
     const required = STORE_PERMISSIONS[key];
     if (!required) {
         const prefsUserId = /^erp_report_prefs_([a-zA-Z0-9_-]{1,64})$/.exec(key)?.[1];
-        return Boolean(prefsUserId && (prefsUserId === user.id || hasPermission(user, 'manage_users')));
+        return Boolean(prefsUserId && (prefsUserId === user.id || await hasPermission(user, 'manage_users')));
     }
     return hasAnyPermission(user, [...required, 'manage_backup']);
 }
 
-function canReadStore(user, key) {
+async function canReadStore(user, key) {
     if (key === 'erp_settings' || key === 'erp_printer_profiles' || key === 'erp_printed_documents') return true;
     if (key === 'erp_items') {
         return hasAnyPermission(user, [
@@ -375,7 +385,7 @@ function canReadStore(user, key) {
     return canAccessStore(user, key);
 }
 
-function redactStoreValue(user, key, value) {
+async function redactStoreValue(user, key, value) {
     if (key === 'erp_users' && Array.isArray(value)) {
         return value.map((entry) => {
             if (!entry || typeof entry !== 'object') return entry;
@@ -383,7 +393,7 @@ function redactStoreValue(user, key, value) {
             return safeUser;
         });
     }
-    if (key !== 'erp_items' || hasPermission(user, 'view_item_costs')) {
+    if (key !== 'erp_items' || await hasPermission(user, 'view_item_costs')) {
         return value;
     }
     if (!Array.isArray(value)) return value;
@@ -394,13 +404,13 @@ function redactStoreValue(user, key, value) {
     });
 }
 
-function canWriteStore(user, key, value) {
+async function canWriteStore(user, key, value) {
     if (key === 'erp_audit_logs') {
-        if (!Array.isArray(value) || !hasPermission(user, 'view_dashboard')) return false;
-        if (!hasPermission(user, 'manage_users')) {
+        if (!Array.isArray(value) || !(await hasPermission(user, 'view_dashboard'))) return false;
+        if (!(await hasPermission(user, 'manage_users'))) {
             return value.every((entry) => entry && typeof entry === 'object' && typeof entry.id === 'string');
         }
-        const stored = getDbEngine().getItem(key);
+        const stored = await getDbEngine().getItem(key);
         const previous = stored.found && Array.isArray(stored.value) ? stored.value : [];
         for (let added = 1; added <= Math.min(250, value.length); added += 1) {
             const retained = previous.slice(0, Math.max(0, previous.length - added));
@@ -418,19 +428,21 @@ function canWriteStore(user, key, value) {
     return canAccessStore(user, key);
 }
 
-function mergeAuditLogAppend(user, incoming) {
-    if (hasPermission(user, 'manage_users')) return incoming;
-    const stored = getDbEngine().getItem('erp_audit_logs');
+async function mergeAuditLogAppend(user, incoming) {
+    if (await hasPermission(user, 'manage_users')) return incoming;
+    const stored = await getDbEngine().getItem('erp_audit_logs');
     const previous = stored.found && Array.isArray(stored.value) ? stored.value : [];
     const previousIds = new Set(previous.map((entry) => entry?.id).filter(Boolean));
     const appended = incoming.filter((entry) => !previousIds.has(entry.id));
     return [...appended, ...previous].slice(0, 250);
 }
 
-function filterAuthorizedStores(user, stores) {
+async function filterAuthorizedStores(user, stores) {
     const filtered = {};
     for (const [key, value] of Object.entries(stores)) {
-        if (canReadStore(user, key)) filtered[key] = redactStoreValue(user, key, value);
+        if (await canReadStore(user, key)) {
+            filtered[key] = await redactStoreValue(user, key, value);
+        }
     }
     return filtered;
 }
@@ -478,8 +490,8 @@ function decryptWithSafeStorage(payload) {
     }
 }
 
-function isElectronAiAnalysisEnabled() {
-    const stored = getDbEngine().getItem('erp_settings');
+async function isElectronAiAnalysisEnabled() {
+    const stored = await getDbEngine().getItem('erp_settings');
     if (
         stored.found &&
         stored.value &&
@@ -491,10 +503,10 @@ function isElectronAiAnalysisEnabled() {
     return true;
 }
 
-function resolveElectronGeminiKeyInfo() {
+async function resolveElectronGeminiKeyInfo() {
     const engine = getDbEngine();
-    const encryptedKey = engine.getEncryptedSecret('gemini_api_key', decryptWithSafeStorage);
-    const secretStatus = engine.getEncryptedSecretStatus('gemini_api_key');
+    const encryptedKey = await engine.getEncryptedSecret('gemini_api_key', decryptWithSafeStorage);
+    const secretStatus = await engine.getEncryptedSecretStatus('gemini_api_key');
     return resolveGeminiKeyStatus({
         encryptedKey,
         secretStatus,
@@ -502,8 +514,8 @@ function resolveElectronGeminiKeyInfo() {
     });
 }
 
-function buildElectronAiStatusPayload() {
-    const info = resolveElectronGeminiKeyInfo();
+async function buildElectronAiStatusPayload() {
+    const info = await resolveElectronGeminiKeyInfo();
     return {
         ok: true,
         model: GEMINI_MODEL,
@@ -514,11 +526,11 @@ function buildElectronAiStatusPayload() {
         encryptionMethod: info.encryptionMethod,
         updatedAt: info.updatedAt,
         envConfigured: info.envConfigured,
-        analysisEnabled: isElectronAiAnalysisEnabled(),
+        analysisEnabled: await isElectronAiAnalysisEnabled(),
     };
 }
 
-function createElectronGenAIClient(overrideApiKey) {
+async function createElectronGenAIClient(overrideApiKey) {
     if (typeof overrideApiKey === 'string' && overrideApiKey.trim()) {
         const validation = validateGeminiApiKeyFormat(overrideApiKey);
         if (!validation.ok) {
@@ -537,7 +549,7 @@ function createElectronGenAIClient(overrideApiKey) {
         };
     }
 
-    const info = resolveElectronGeminiKeyInfo();
+    const info = await resolveElectronGeminiKeyInfo();
     if (!info.apiKey || info.keySource === 'none') {
         throw new Error(
             info.decryptionFailed
@@ -578,11 +590,11 @@ function assertTrustedSender(event) {
 }
 
 function registerSecureIpcHandlers() {
-    ipcMain.handle(AUTH_CHANNELS.STATUS, (event) => {
+    ipcMain.handle(AUTH_CHANNELS.STATUS, async (event) => {
         assertTrustedSender(event);
-        const users = getAuthUsers();
-        const user = getActiveAuthUser();
-        const role = getAuthRoleForUser(user);
+        const users = await getAuthUsers();
+        const user = await getActiveAuthUser();
+        const role = await getAuthRoleForUser(user);
         const requiresSetup = !users.some((entry) => Boolean(entry.passwordHash));
         return {
             ok: true,
@@ -594,9 +606,9 @@ function registerSecureIpcHandlers() {
         };
     });
 
-    ipcMain.handle(AUTH_CHANNELS.SETUP_ADMIN, (event, payload) => {
+    ipcMain.handle(AUTH_CHANNELS.SETUP_ADMIN, async (event, payload) => {
         assertTrustedSender(event);
-        const users = getAuthUsers();
+        const users = await getAuthUsers();
         if (users.some((entry) => Boolean(entry.passwordHash))) {
             throw new Error('INITIAL_SETUP_ALREADY_COMPLETED');
         }
@@ -627,22 +639,22 @@ function registerSecureIpcHandlers() {
         const updatedUsers = users.some((entry) => entry.id === configured.id)
             ? users.map((entry) => entry.id === configured.id ? configured : entry)
             : [configured, ...users];
-        getDbEngine().setItem('erp_users', updatedUsers);
+        await getDbEngine().setItem('erp_users', updatedUsers);
         updateRememberedSession(configured, rememberMe);
         authSessionUserId = configured.id;
-        getDbEngine().setItem('erp_current_user_id', configured.id);
-        getDbEngine().setItem('erp_active_report_user_id', configured.id);
+        await getDbEngine().setItem('erp_current_user_id', configured.id);
+        await getDbEngine().setItem('erp_active_report_user_id', configured.id);
         return { ok: true, user: withoutPasswordHash(configured) };
     });
 
-    ipcMain.handle(AUTH_CHANNELS.LOGIN, (event, payload) => {
+    ipcMain.handle(AUTH_CHANNELS.LOGIN, async (event, payload) => {
         assertTrustedSender(event);
         const username = typeof payload?.username === 'string' ? payload.username.trim().toLowerCase() : '';
         const password = typeof payload?.password === 'string' ? payload.password : '';
         const rememberMe = payload?.rememberMe === true;
         if (!username || !password) throw new Error('CREDENTIALS_REQUIRED');
         if (isLoginRateLimited(username)) throw new Error('LOGIN_RATE_LIMITED');
-        const users = getAuthUsers();
+        const users = await getAuthUsers();
         const lockedUser = users.find((entry) => (entry.username || entry.id).trim().toLowerCase() === username);
         if (lockedUser) {
             const lockStatus = isAccountLocked(lockedUser);
@@ -653,17 +665,17 @@ function registerSecureIpcHandlers() {
         const user = users.find((entry) => (entry.username || entry.id).trim().toLowerCase() === username);
         if (!user || user.isActive === false) {
             recordFailedLogin(username);
-            recordFailedLoginToDb(username);
+            await recordFailedLoginToDb(username);
             throw new Error('INVALID_CREDENTIALS');
         }
         const result = verifyPasswordHash(password, user.passwordHash);
         if (!result.valid) {
             recordFailedLogin(username);
-            recordFailedLoginToDb(username);
+            await recordFailedLoginToDb(username);
             throw new Error(user.passwordHash ? 'INVALID_CREDENTIALS' : 'PASSWORD_NOT_SET');
         }
         loginAttempts.delete(username);
-        resetFailedLoginAttempts(user.id);
+        await resetFailedLoginAttempts(user.id);
 
         const updatedUser = {
             ...user,
@@ -672,24 +684,25 @@ function registerSecureIpcHandlers() {
                 : {}),
             lastLoginAt: new Date().toISOString(),
         };
-        getDbEngine().setItem('erp_users', users.map((entry) => entry.id === user.id ? updatedUser : entry));
+        await getDbEngine().setItem('erp_users', users.map((entry) => entry.id === user.id ? updatedUser : entry));
         updateRememberedSession(updatedUser, rememberMe);
         authSessionUserId = user.id;
-        getDbEngine().setItem('erp_current_user_id', user.id);
-        getDbEngine().setItem('erp_active_report_user_id', user.id);
+        await getDbEngine().setItem('erp_current_user_id', user.id);
+        await getDbEngine().setItem('erp_active_report_user_id', user.id);
         return { ok: true, user: withoutPasswordHash(updatedUser) };
     });
 
-    ipcMain.handle(AUTH_CHANNELS.LOGOUT, (event) => {
+    ipcMain.handle(AUTH_CHANNELS.LOGOUT, async (event) => {
         assertTrustedSender(event);
         clearRememberedSession(REMEMBERED_SESSION_FILE);
         authSessionUserId = null;
         return { ok: true };
     });
 
-    ipcMain.handle(AUTH_CHANNELS.SWITCH_USER, (event, targetUserId) => {
-        const caller = assertPermission(event, ['manage_users']);
-        const target = getAuthUsers().find((entry) => entry.id === targetUserId && entry.isActive !== false);
+    ipcMain.handle(AUTH_CHANNELS.SWITCH_USER, async (event, targetUserId) => {
+        const caller = await assertPermission(event, ['manage_users']);
+        const users = await getAuthUsers();
+        const target = users.find((entry) => entry.id === targetUserId && entry.isActive !== false);
         if (!target) throw new Error('TARGET_USER_UNAVAILABLE');
         const remembered = readRememberedSession({
             filePath: REMEMBERED_SESSION_FILE,
@@ -697,103 +710,193 @@ function registerSecureIpcHandlers() {
         });
         if (remembered) updateRememberedSession(target, true);
         authSessionUserId = target.id;
-        getDbEngine().setItem('erp_current_user_id', target.id);
-        getDbEngine().setItem('erp_active_report_user_id', target.id);
+        await getDbEngine().setItem('erp_current_user_id', target.id);
+        await getDbEngine().setItem('erp_active_report_user_id', target.id);
         return { ok: true, userId: target.id, switchedBy: caller.id };
     });
 
-    ipcMain.handle(CHANNELS.PING, (event) => {
+    const STORAGE_BUSINESS_ERROR_CODES = new Set([
+        'NEGATIVE_STOCK',
+        'INVALID_STOCK_QUANTITY',
+        'INVALID_INVOICE',
+        'INVALID_INVOICE_TOTAL',
+        'INVALID_INVOICE_PAID',
+        'INVOICE_OVERPAID',
+        'INVALID_INVOICE_ITEMS',
+        'INVALID_INVOICE_ITEM',
+        'INVALID_INVOICE_QUANTITY',
+        'INVALID_INVOICE_PRICE',
+        'INVALID_INVOICE_DISCOUNT',
+        'INVALID_INVOICE_PARTY',
+        'CREDIT_LIMIT_EXCEEDED',
+        'MISSING_WAREHOUSE_REFERENCE',
+        'MISSING_ITEM_REFERENCE',
+        'MISSING_CUSTOMER_REFERENCE',
+        'MISSING_SUPPLIER_REFERENCE',
+        'MISSING_INVOICE_REFERENCE',
+        'MISSING_ACCOUNT_REFERENCE',
+        'MISSING_ROLE_REFERENCE',
+        'DUPLICATE_ID',
+        'INVOICE_TOTAL_MISMATCH',
+        'VOUCHER_PARTY_MISMATCH',
+        'INVALID_JOURNAL_ENTRY',
+        'BUSINESS_RULE_VIOLATION',
+    ]);
+
+    /**
+     * Turns a data-integrity rejection from the storage engine into an IPC
+     * result the renderer can display without retrying. Transient/unexpected
+     * errors return null so the caller rethrows and the write bridge retries.
+     */
+    function toStorageBusinessFailure(error) {
+        const code = error && typeof error === 'object' ? error.code : undefined;
+        if (typeof code === 'string' && STORAGE_BUSINESS_ERROR_CODES.has(code)) {
+            return {
+                ok: false,
+                permanent: true,
+                code,
+                error: error instanceof Error ? error.message : String(error?.message || code),
+                details: error && typeof error === 'object' ? error.details : undefined,
+            };
+        }
+        return null;
+    }
+
+    ipcMain.handle(CHANNELS.PING, async (event) => {
         assertTrustedSender(event);
-        const stats = getDbEngine().getStats();
+        const stats = await getDbEngine().getStats();
         return {
             ok: true,
             engine: stats.engine,
             journalMode: stats.journalMode,
         };
-    });
-
-    ipcMain.handle(CHANNELS.LOAD_ALL, (event) => {
-        const user = assertAuthenticated(event);
-        const loaded = getDbEngine().loadAll();
+    });    ipcMain.handle(CHANNELS.LOAD_ALL, async (event) => {
+        const user = await assertAuthenticated(event);
+        const loaded = await getDbEngine().loadAll();
+        const stores = await filterAuthorizedStores(user, loaded.stores);
+        const revisionByKey = {};
+        for (const key of Object.keys(stores)) {
+            if (Number.isSafeInteger(loaded.revisionByKey?.[key])) {
+                revisionByKey[key] = loaded.revisionByKey[key];
+            }
+        }
         return {
             ...loaded,
-            stores: filterAuthorizedStores(user, loaded.stores),
-            sessionContext: { user: withoutPasswordHash(user), role: getAuthRoleForUser(user) },
+            stores,
+            revisionByKey,
+            sessionContext: { user: withoutPasswordHash(user), role: await getAuthRoleForUser(user) },
         };
     });
 
-    ipcMain.handle(CHANNELS.GET_ITEM, (event, key) => {
-        const user = assertAuthenticated(event);
-        if (typeof key !== 'string' || !canReadStore(user, key)) throw new Error('PERMISSION_DENIED');
-        const result = getDbEngine().getItem(key);
-        return result.found ? { ...result, value: redactStoreValue(user, key, result.value) } : result;
+    ipcMain.handle(CHANNELS.GET_ITEM, async (event, key) => {
+        const user = await assertAuthenticated(event);
+        if (typeof key !== 'string' || !(await canReadStore(user, key))) throw new Error('PERMISSION_DENIED');
+        const result = await getDbEngine().getItem(key);
+        return result.found ? { ...result, value: await redactStoreValue(user, key, result.value) } : result;
     });
 
-    ipcMain.handle(CHANNELS.SET_ITEM, (event, payload) => {
-        const user = assertAuthenticated(event);
+    ipcMain.handle(CHANNELS.SET_ITEM, async (event, payload) => {
+        const user = await assertAuthenticated(event);
         if (!payload || typeof payload !== 'object') {
             throw new Error('INVALID_SET_PAYLOAD');
         }
-        if (typeof payload.key !== 'string' || !canWriteStore(user, payload.key, payload.value)) {
+        if (typeof payload.key !== 'string' || !(await canWriteStore(user, payload.key, payload.value))) {
             throw new Error('PERMISSION_DENIED');
         }
         const value = payload.key === 'erp_audit_logs'
-            ? mergeAuditLogAppend(user, payload.value)
-            : preservePasswordHashes(payload.key, payload.value);
-        return getDbEngine().setItem(payload.key, value);
+            ? await mergeAuditLogAppend(user, payload.value)
+            : await preservePasswordHashes(payload.key, payload.value);
+        try {
+            return await getDbEngine().setItem(payload.key, value);
+        } catch (error) {
+            const failure = toStorageBusinessFailure(error);
+            if (failure) return failure;
+            throw error;
+        }
     });
 
-    ipcMain.handle(CHANNELS.SET_BATCH, (event, entries) => {
-        const user = assertAuthenticated(event);
+    ipcMain.handle(CHANNELS.SET_BATCH, async (event, payload) => {
+        const user = await assertAuthenticated(event);
+        const entries = payload?.entries;
+        const expectedRevisions = payload?.expectedRevisions;
         if (!entries || typeof entries !== 'object' || Array.isArray(entries)) throw new Error('INVALID_BATCH_PAYLOAD');
+        if (
+            expectedRevisions !== undefined &&
+            (!expectedRevisions || typeof expectedRevisions !== 'object' || Array.isArray(expectedRevisions))
+        ) {
+            throw new Error('INVALID_STORE_REVISIONS');
+        }
         for (const [key, value] of Object.entries(entries)) {
-            if (!canWriteStore(user, key, value)) throw new Error('PERMISSION_DENIED');
+            if (!(await canWriteStore(user, key, value))) throw new Error('PERMISSION_DENIED');
         }
         const safeEntries = { ...entries };
         if (Object.prototype.hasOwnProperty.call(safeEntries, 'erp_audit_logs')) {
-            safeEntries.erp_audit_logs = mergeAuditLogAppend(user, safeEntries.erp_audit_logs);
+            safeEntries.erp_audit_logs = await mergeAuditLogAppend(user, safeEntries.erp_audit_logs);
         }
         for (const key of Object.keys(safeEntries)) {
-            safeEntries[key] = preservePasswordHashes(key, safeEntries[key]);
+            safeEntries[key] = await preservePasswordHashes(key, safeEntries[key]);
         }
-        return getDbEngine().setBatch(safeEntries);
+        try {
+            return await getDbEngine().setBatch(safeEntries, expectedRevisions);
+        } catch (error) {
+            if (error?.code === 'STORE_REVISION_CONFLICT') {
+                return { ok: false, code: error.code, key: error.key };
+            }
+            const failure = toStorageBusinessFailure(error);
+            if (failure) return failure;
+            throw error;
+        }
     });
 
-    ipcMain.handle(CHANNELS.REMOVE_ITEM, (event, key) => {
-        const user = assertAuthenticated(event);
-        if (typeof key !== 'string' || SESSION_ONLY_KEYS.has(key) || key === 'erp_audit_logs' || !canAccessStore(user, key)) {
+    ipcMain.handle(CHANNELS.REMOVE_ITEM, async (event, payload) => {
+        const user = await assertAuthenticated(event);
+        const key = payload?.key;
+        const expectedRevision = payload?.expectedRevision;
+        if (typeof key !== 'string' || SESSION_ONLY_KEYS.has(key) || key === 'erp_audit_logs' || !(await canAccessStore(user, key))) {
             throw new Error('PERMISSION_DENIED');
         }
-        return getDbEngine().removeItem(key);
+        try {
+            return await getDbEngine().removeItem(key, expectedRevision);
+        } catch (error) {
+            const failure = toStorageBusinessFailure(error);
+            if (failure) return failure;
+            throw error;
+        }
     });
 
-    ipcMain.handle(CHANNELS.MIGRATE_LEGACY, (event, entries) => {
-        assertPermission(event, ['manage_backup', 'manage_users']);
-        return getDbEngine().migrateFromLegacy(entries);
+    ipcMain.handle(CHANNELS.MIGRATE_LEGACY, async (event, entries) => {
+        await assertPermission(event, ['manage_backup', 'manage_users']);
+        try {
+            return await getDbEngine().migrateFromLegacy(entries);
+        } catch (error) {
+            const failure = toStorageBusinessFailure(error);
+            if (failure) return failure;
+            throw error;
+        }
     });
 
-    ipcMain.handle(CHANNELS.STATS, (event) => {
-        assertPermission(event, ['manage_backup', 'manage_settings']);
-        return getDbEngine().getStats();
+    ipcMain.handle(CHANNELS.STATS, async (event) => {
+        await assertPermission(event, ['manage_backup', 'manage_settings']);
+        return await getDbEngine().getStats();
     });
 
-    ipcMain.handle(CHANNELS.VERIFY_INTEGRITY, (event) => {
-        assertPermission(event, ['manage_backup', 'manage_settings']);
-        return getDbEngine().verifyIntegrity();
+    ipcMain.handle(CHANNELS.VERIFY_INTEGRITY, async (event) => {
+        await assertPermission(event, ['manage_backup', 'manage_settings']);
+        return await getDbEngine().verifyIntegrity();
     });
 
-    ipcMain.handle(CHANNELS.EXPORT_SQLITE, async (event, suggestedName) => {
-        assertPermission(event, ['manage_backup']);
+    ipcMain.handle(CHANNELS.EXPORT_BACKUP, async (event, suggestedName) => {
+        await assertPermission(event, ['manage_backup']);
         const engine = getDbEngine();
         const defaultName =
             typeof suggestedName === 'string' && suggestedName.trim()
                 ? path.basename(suggestedName.trim()).replace(/[^a-zA-Z0-9._-]/g, '_')
-                : `erp_backup_${new Date().toISOString().split('T')[0]}.sqlite`;
+                : `erp_backup_${new Date().toISOString().split('T')[0]}.json`;
 
         const result = await dialog.showSaveDialog(mainWindow, {
-            title: 'حفظ نسخة قاعدة البيانات المحلية (SQLite)',
+            title: 'حفظ نسخة قاعدة البيانات (PostgreSQL)',
             defaultPath: path.join(app.getPath('documents'), defaultName),
-            filters: [{ name: 'SQLite Database', extensions: ['sqlite', 'db'] }],
+            filters: [{ name: 'PostgreSQL Backup', extensions: ['json'] }],
         });
 
         if (result.canceled || !result.filePath) {
@@ -802,17 +905,17 @@ function registerSecureIpcHandlers() {
 
         const chosenDir = path.dirname(path.resolve(result.filePath));
         const chosenFile = path.basename(result.filePath);
-        return engine.backupToPath(chosenDir, chosenFile);
+        return await engine.backupToPath(chosenDir, chosenFile);
     });
 
-    ipcMain.handle(CHANNELS.IMPORT_SQLITE, async (event) => {
-        const user = assertPermission(event, ['manage_backup']);
+    ipcMain.handle(CHANNELS.IMPORT_BACKUP, async (event) => {
+        const user = await assertPermission(event, ['manage_backup']);
         const engine = getDbEngine();
         const result = await dialog.showOpenDialog(mainWindow, {
-            title: 'استيراد قاعدة بيانات SQLite',
+            title: 'استيراد نسخة قاعدة البيانات (PostgreSQL)',
             defaultPath: app.getPath('documents'),
             properties: ['openFile'],
-            filters: [{ name: 'SQLite Database', extensions: ['sqlite', 'db'] }],
+            filters: [{ name: 'PostgreSQL Backup', extensions: ['json'] }],
         });
 
         if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
@@ -822,28 +925,36 @@ function registerSecureIpcHandlers() {
         const chosenPath = path.resolve(result.filePaths[0]);
         const chosenDir = path.dirname(chosenPath);
         const autoSafetyDir = path.resolve(app.getPath('userData'), 'data', 'pre_import_backups');
-        await engine.backupToPath(autoSafetyDir, `pre_import_${Date.now()}.sqlite`);
+        await engine.backupToPath(autoSafetyDir, `pre_import_${Date.now()}.json`);
 
-        const imported = engine.importFromSqliteFile(chosenPath, chosenDir);
-        if (!getAuthUsers().some((entry) => entry.id === user.id && entry.isActive !== false)) {
+        const imported = await engine.importFromJsonFile(chosenPath, chosenDir);
+        if (!(await getAuthUsers()).some((entry) => entry.id === user.id && entry.isActive !== false)) {
             authSessionUserId = null;
         }
-        const loaded = engine.loadAll();
+        const loaded = await engine.loadAll();
+        const stores = authSessionUserId ? await filterAuthorizedStores(user, loaded.stores) : {};
+        const revisionByKey = {};
+        for (const key of Object.keys(stores)) {
+            if (Number.isSafeInteger(loaded.revisionByKey?.[key])) {
+                revisionByKey[key] = loaded.revisionByKey[key];
+            }
+        }
         return {
             ok: true,
             importedKeys: imported.importedKeys,
-            stores: authSessionUserId ? filterAuthorizedStores(user, loaded.stores) : {},
+            stores,
+            revisionByKey,
             fileName: path.basename(chosenPath),
         };
     });
 
-    ipcMain.handle(AI_CHANNELS.GET_STATUS, (event) => {
-        assertPermission(event, ['manage_settings', 'view_reports']);
-        return buildElectronAiStatusPayload();
+    ipcMain.handle(AI_CHANNELS.GET_STATUS, async (event) => {
+        await assertPermission(event, ['manage_settings', 'view_reports']);
+        return await buildElectronAiStatusPayload();
     });
 
-    ipcMain.handle(AI_CHANNELS.SAVE_KEY, (event, rawApiKey) => {
-        assertPermission(event, ['manage_settings']);
+    ipcMain.handle(AI_CHANNELS.SAVE_KEY, async (event, rawApiKey) => {
+        await assertPermission(event, ['manage_settings']);
         const validation = validateGeminiApiKeyFormat(rawApiKey);
         if (!validation.ok) {
             throw new Error(validation.error);
@@ -854,30 +965,30 @@ function registerSecureIpcHandlers() {
             try {
                 const cipherBuf = safeStorage.encryptString(clean);
                 const maskedHint = maskGeminiApiKey(clean);
-                engine.setEncryptedSecret('gemini_api_key', '', {
+                await engine.setEncryptedSecret('gemini_api_key', '', {
                     ciphertext: `safe_v1:${cipherBuf.toString('base64')}`,
                     method: 'electron-safe-storage',
                     maskedHint,
                 });
             } catch {
-                engine.setEncryptedSecret('gemini_api_key', clean);
+                await engine.setEncryptedSecret('gemini_api_key', clean);
             }
         } else {
-            engine.setEncryptedSecret('gemini_api_key', clean);
+            await engine.setEncryptedSecret('gemini_api_key', clean);
         }
-        return buildElectronAiStatusPayload();
+        return await buildElectronAiStatusPayload();
     });
 
-    ipcMain.handle(AI_CHANNELS.DELETE_KEY, (event) => {
-        assertPermission(event, ['manage_settings']);
-        getDbEngine().deleteEncryptedSecret('gemini_api_key');
-        return buildElectronAiStatusPayload();
+    ipcMain.handle(AI_CHANNELS.DELETE_KEY, async (event) => {
+        await assertPermission(event, ['manage_settings']);
+        await getDbEngine().deleteEncryptedSecret('gemini_api_key');
+        return await buildElectronAiStatusPayload();
     });
 
     ipcMain.handle(AI_CHANNELS.TEST, async (event, rawApiKey) => {
-        assertPermission(event, ['manage_settings']);
+        await assertPermission(event, ['manage_settings']);
         try {
-            const { client, keySource } = createElectronGenAIClient(rawApiKey);
+            const { client, keySource } = await createElectronGenAIClient(rawApiKey);
             const startedAt = Date.now();
             const response = await client.models.generateContent({
                 model: GEMINI_MODEL,
@@ -896,15 +1007,15 @@ function registerSecureIpcHandlers() {
     });
 
     ipcMain.handle(AI_CHANNELS.GENERATE, async (event, prompt) => {
-        assertPermission(event, ['manage_settings', 'view_reports']);
-        if (!isElectronAiAnalysisEnabled()) {
+        await assertPermission(event, ['manage_settings', 'view_reports']);
+        if (!(await isElectronAiAnalysisEnabled())) {
             throw new Error('تم تعطيل التحليل الذكي من إعدادات النظام (الإعدادات > الذكاء الاصطناعي).');
         }
         if (typeof prompt !== 'string' || !prompt.trim()) {
             throw new Error('نص الطلب (Prompt) مطلوب.');
         }
         try {
-            const { client } = createElectronGenAIClient();
+            const { client } = await createElectronGenAIClient();
             const response = await client.models.generateContent({
                 model: GEMINI_MODEL,
                 contents: prompt,
@@ -916,7 +1027,7 @@ function registerSecureIpcHandlers() {
     });
 
     ipcMain.handle(ALERT_CHANNELS.REORDER_EMAIL, async (event, payload) => {
-        assertPermission(event, [
+        await assertPermission(event, [
             'manage_settings', 'view_dashboard', 'manage_items', 'manage_transactions',
             'perform_stocktaking', 'manage_sales', 'manage_purchases',
         ]);
@@ -1080,26 +1191,48 @@ if (!hasSingleInstanceLock) {
         }
     });
 
-    app.whenReady().then(() => {
-        getDbEngine();
-        restoreRememberedSession();
-        registerSecureIpcHandlers();
-        createMainWindow();
-        startAutomaticUpdates();
+    app.whenReady().then(async () => {
+        try {
+            await initializeDbEngine();
+            await restoreRememberedSession();
+            registerSecureIpcHandlers();
+            createMainWindow();
+            startAutomaticUpdates();
 
-        app.on('activate', () => {
-            if (BrowserWindow.getAllWindows().length === 0) {
-                createMainWindow();
-            }
-        });
+            app.on('activate', () => {
+                if (BrowserWindow.getAllWindows().length === 0) {
+                    createMainWindow();
+                }
+            });
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            console.error('[startup] Failed to initialize the storage engine:', error);
+            dialog.showErrorBox(
+                'تعذر بدء النظام',
+                `تعذر تهيئة PostgreSQL. تحقق من DATABASE_URL أو إعدادات POSTGRES_* واتصال الخادم.\n\n${message}`
+            );
+            app.quit();
+        }
     });
 }
 
-app.on('before-quit', () => {
-    if (dbEngine) {
-        dbEngine.checkpointAndClose();
+let dbCloseComplete = false;
+let dbCloseInProgress = false;
+app.on('before-quit', (event) => {
+    if (!dbEngine || dbCloseComplete) return;
+    event.preventDefault();
+    if (dbCloseInProgress) return;
+    dbCloseInProgress = true;
+    void dbEngine.close().then(() => {
         dbEngine = null;
-    }
+        dbCloseComplete = true;
+        app.quit();
+    }).catch((error) => {
+        console.error('[shutdown] Failed to close the storage engine:', error);
+        dbEngine = null;
+        dbCloseComplete = true;
+        app.quit();
+    });
 });
 
 app.on('window-all-closed', () => {
