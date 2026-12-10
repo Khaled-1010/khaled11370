@@ -5,6 +5,12 @@ import ArabicNumberInput from './ui/ArabicNumberInput.tsx';
 import { formatArabicNumber, toArabicDigits } from '../utils/arabicNumbers.ts';
 import { exportTableToXlsx } from '../utils/excelExport.ts';
 import {
+    getWarehouseDeleteBlockReason,
+    suggestWarehouseCode,
+    validateWarehouseFields,
+    validateWarehouseTransfer,
+} from '../utils/warehouses.ts';
+import {
     ArrowDownTrayIcon,
     ArrowsRightLeftIcon,
     CheckCircleIcon,
@@ -194,7 +200,7 @@ const Warehouses: React.FC<WarehousesProps> = ({
     }, [warehouses, searchTerm, typeFilter, statusFilter]);
 
     const nextWarehouseCode = () => {
-        return `WH-${String(warehouses.length + 1).padStart(2, '0')}`;
+        return suggestWarehouseCode(warehouses);
     };
 
     const handleOpenAdd = () => {
@@ -236,19 +242,13 @@ const Warehouses: React.FC<WarehousesProps> = ({
             return;
         }
 
-        const duplicateName = warehouses.some(
-            w => w.name.trim().toLowerCase() === trimmedName.toLowerCase() && w.id !== editingWarehouse?.id
+        const warehouseFieldError = validateWarehouseFields(
+            warehouses,
+            { code: trimmedCode, name: trimmedName, location: trimmedLocation },
+            editingWarehouse?.id,
         );
-        if (duplicateName) {
-            setFormError(`يوجد مستودع آخر مسجل باسم "${trimmedName}".`);
-            return;
-        }
-
-        const duplicateCode = warehouses.some(
-            w => (w.code || '').trim().toLowerCase() === trimmedCode.toLowerCase() && w.id !== editingWarehouse?.id
-        );
-        if (duplicateCode) {
-            setFormError(`الكود "${trimmedCode}" مستخدم بالفعل لمستودع آخر.`);
+        if (warehouseFieldError) {
+            setFormError(warehouseFieldError);
             return;
         }
 
@@ -300,32 +300,19 @@ const Warehouses: React.FC<WarehousesProps> = ({
         setIsFormModalOpen(false);
     };
 
-    const getWarehouseDeleteBlockReason = (wh: Warehouse): string | null => {
-        if (warehouses.length <= 1) {
-            return 'لا يمكن حذف جميع المخازن؛ يجب أن يبقى مستودع واحد على الأقل في النظام.';
-        }
-        if (wh.id === defaultWarehouseId) {
-            return 'لا يمكن حذف المستودع الافتراضي المحدد في إعدادات النظام. قم بتغيير المستودع الافتراضي أولاً.';
-        }
-        const stat = warehouseStatsMap.get(wh.id);
-        if ((stat?.totalUnits ?? 0) > 0) {
-            return `لا يمكن حذف المستودع "${wh.name}" لاحتوائه على ${formatNum(stat?.totalUnits ?? 0)} وحدة. قم بتحويل الأرصدة لمستودع آخر أولاً.`;
-        }
-        const txCount = transactions.filter(t => t.warehouseId === wh.id).length;
-        if (txCount > 0) {
-            return `لا يمكن حذف المستودع "${wh.name}" لارتباطه بـ ${txCount} حركة مخزنية. يمكنك تعطيل حالته بدلاً من الحذف.`;
-        }
-        const invCount =
-            salesInvoices.filter(inv => inv.warehouseId === wh.id).length +
-            purchaseInvoices.filter(inv => inv.warehouseId === wh.id).length;
-        if (invCount > 0) {
-            return `لا يمكن حذف المستودع "${wh.name}" لارتباطه بـ ${invCount} فاتورة مبيعات/مشتريات. يمكنك تعطيل حالته بدلاً من الحذف.`;
-        }
-        return null;
-    };
+    const getWarehouseDeleteBlockReasonForUi = (wh: Warehouse): string | null =>
+        getWarehouseDeleteBlockReason({
+            warehouses,
+            warehouse: wh,
+            defaultWarehouseId,
+            items,
+            transactions,
+            salesInvoices,
+            purchaseInvoices,
+        });
 
     const handleRequestDelete = (wh: Warehouse) => {
-        const reason = getWarehouseDeleteBlockReason(wh);
+        const reason = getWarehouseDeleteBlockReasonForUi(wh);
         if (reason) {
             showStatus('error', reason);
             return;
@@ -335,7 +322,7 @@ const Warehouses: React.FC<WarehousesProps> = ({
 
     const handleConfirmDelete = () => {
         if (!deletingWarehouse) return;
-        const reason = getWarehouseDeleteBlockReason(deletingWarehouse);
+        const reason = getWarehouseDeleteBlockReasonForUi(deletingWarehouse);
         if (reason) {
             setDeletingWarehouse(null);
             showStatus('error', reason);
@@ -391,24 +378,19 @@ const Warehouses: React.FC<WarehousesProps> = ({
 
     const handleConfirmTransfer = (e: React.FormEvent) => {
         e.preventDefault();
-        const qty = Math.floor(Number(transferQty) || 0);
-
-        if (!transferFromId || !transferToId || !transferItemId) {
-            setTransferError('يرجى تحديد المستودع المصدر والوجهة والصنف.');
+        const transferResult = validateWarehouseTransfer({
+            fromWarehouseId: transferFromId,
+            toWarehouseId: transferToId,
+            itemId: transferItemId,
+            quantity: transferQty,
+            warehouses,
+            items,
+        });
+        if (transferResult.ok === false) {
+            setTransferError(transferResult.error);
             return;
         }
-        if (transferFromId === transferToId) {
-            setTransferError('يجب أن يكون المستودع الوجهة مختلفاً عن المستودع المصدر.');
-            return;
-        }
-        if (qty <= 0) {
-            setTransferError('يرجى إدخال كمية صحيحة أكبر من صفر.');
-            return;
-        }
-        if (qty > availableInSource) {
-            setTransferError(`الكمية المطلوبة (${qty}) تتجاوز الرصيد المتاح بالمستودع المصدر (${availableInSource}).`);
-            return;
-        }
+        const qty = transferResult.quantity;
 
         const fromName = warehouses.find(w => w.id === transferFromId)?.name || transferFromId;
         const toName = warehouses.find(w => w.id === transferToId)?.name || transferToId;
@@ -960,7 +942,14 @@ const Warehouses: React.FC<WarehousesProps> = ({
                             onChange={e => setWhActive(e.target.checked)}
                             className="rounded border-gray-600 bg-gray-800 text-indigo-600 focus:ring-indigo-500"
                         />
-                        <span>المستودع نشط ومتاح لحركات الإضافة والصرف والفواتير</span>
+                        <span>
+                            المستودع نشط ومتاح لحركات الإضافة والصرف والفواتير
+                            {editingWarehouse?.id === defaultWarehouseId && !whActive && (
+                                <span className="block mt-1 text-amber-300">
+                                    لا يمكن إيقاف المستودع الافتراضي للنظام قبل تغيير الإعداد الافتراضي.
+                                </span>
+                            )}
+                        </span>
                     </label>
 
                     <div className="flex justify-end gap-3 pt-4 border-t border-gray-700">
@@ -1187,8 +1176,12 @@ const Warehouses: React.FC<WarehousesProps> = ({
                                 className="w-full bg-gray-700 text-white px-3 py-2 rounded-lg border border-gray-600 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                             >
                                 {warehouses.map(wh => (
-                                    <option key={wh.id} value={wh.id}>
-                                        {wh.name}
+                                    <option
+                                        key={wh.id}
+                                        value={wh.id}
+                                        disabled={wh.isActive === false}
+                                    >
+                                        {wh.name}{wh.isActive === false ? ' — موقوف' : ''}
                                     </option>
                                 ))}
                             </select>
@@ -1205,8 +1198,12 @@ const Warehouses: React.FC<WarehousesProps> = ({
                                 className="w-full bg-gray-700 text-white px-3 py-2 rounded-lg border border-gray-600 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                             >
                                 {warehouses.map(wh => (
-                                    <option key={wh.id} value={wh.id}>
-                                        {wh.name}
+                                    <option
+                                        key={wh.id}
+                                        value={wh.id}
+                                        disabled={wh.isActive === false}
+                                    >
+                                        {wh.name}{wh.isActive === false ? ' — موقوف' : ''}
                                     </option>
                                 ))}
                             </select>

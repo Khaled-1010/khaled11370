@@ -147,7 +147,129 @@ function validateStockNonNegative(previousItems, nextItems) {
     return { ok: true };
 }
 
-function validateInvoiceFields(invoice, kind) {
+function normalizeUnitFactor(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return 1;
+    return Math.round(n * 1_000_000) / 1_000_000;
+}
+
+function roundUnitPrice(value) {
+    return Math.round((Number(value) || 0) * 1_000_000) / 1_000_000;
+}
+
+function resolveLineUnit(item, line) {
+    const baseName = String(item?.baseUnitName || '').trim() || 'قطعة';
+    const units = Array.isArray(item?.units) ? item.units : [];
+    const unitId = typeof line.unitId === 'string' ? line.unitId.trim() : '';
+    const unitName = typeof line.unitName === 'string' ? line.unitName.trim() : '';
+    if (unitId && unitId !== '__base__') {
+        const byId = units.find((unit) => unit && String(unit.id || '').trim() === unitId);
+        if (byId) return byId;
+    }
+    if (unitName) {
+        const norm = unitName.toLowerCase();
+        if (norm === baseName.toLowerCase()) {
+            return { id: '__base__', name: baseName, factor: 1 };
+        }
+        const byName = units.find(
+            (unit) => unit && String(unit.name || '').trim().toLowerCase() === norm
+        );
+        if (byName) return byName;
+    }
+    const storedFactor = normalizeUnitFactor(line.unitFactor);
+    if ((unitName || unitId) && storedFactor !== 1) {
+        return { id: unitId || `legacy_unit_${storedFactor}`, name: unitName || baseName, factor: storedFactor };
+    }
+    return { id: '__base__', name: baseName, factor: 1 };
+}
+
+function validateInvoiceLinePricing(invoice, line, item, kind) {
+    const unit = resolveLineUnit(item, line);
+    const resolvedFactor = normalizeUnitFactor(unit.factor);
+    const unitPrice = Number(line.unitPrice) || 0;
+
+    const declaredFactor = line.unitFactor === undefined || line.unitFactor === null
+        ? resolvedFactor
+        : Number(line.unitFactor);
+    if (!Number.isFinite(declaredFactor) || declaredFactor <= 0) {
+        return {
+            ok: false,
+            code: 'INVALID_INVOICE_UNIT',
+            error: `معامل تحويل الوحدة في الفاتورة ${invoice.id} غير صالح.`,
+            details: { invoiceId: invoice.id, itemId: line.itemId },
+        };
+    }
+
+    // نستخدم معامل التحويل المثبت في الفاتورة لضمان بقاء الحسابات صحيحة حتى لو تغيّر الصنف لاحقاً.
+    const factor = declaredFactor;
+    const baseUnitPrice = roundUnitPrice(unitPrice / factor);
+
+    const declaredBaseQuantity = line.baseQuantity;
+    if (declaredBaseQuantity !== undefined && declaredBaseQuantity !== null) {
+        const expectedBaseQuantity = roundUnitPrice((Number(line.quantity) || 0) * declaredFactor);
+        if (Math.abs(Number(declaredBaseQuantity) - expectedBaseQuantity) > 0.000001) {
+            return {
+                ok: false,
+                code: 'INVALID_INVOICE_UNIT',
+                error: `الكمية بالوحدة الأساسية في الفاتورة ${invoice.id} لا تطابق الكمية × معامل التحويل.`,
+                details: { invoiceId: invoice.id, itemId: line.itemId },
+            };
+        }
+    }
+
+    const declaredBasePrice = line.baseUnitPrice;
+    if (declaredBasePrice !== undefined && declaredBasePrice !== null) {
+        const expectedBasePrice = roundUnitPrice(unitPrice / declaredFactor);
+        if (Math.abs(Number(declaredBasePrice) - expectedBasePrice) > 0.0001) {
+            return {
+                ok: false,
+                code: 'INVALID_INVOICE_UNIT',
+                error: `سعر الوحدة الأساسية في الفاتورة ${invoice.id} لا يطابق سعر الوحدة ÷ معامل التحويل.`,
+                details: { invoiceId: invoice.id, itemId: line.itemId },
+            };
+        }
+    }
+
+    if (kind !== 'sales' || !item) return { ok: true };
+
+    const unitMin = unit.minSalePrice !== undefined && unit.minSalePrice !== null
+        ? Number(unit.minSalePrice) / factor
+        : undefined;
+    const unitMax = unit.maxSalePrice !== undefined && unit.maxSalePrice !== null
+        ? Number(unit.maxSalePrice) / factor
+        : undefined;
+    const itemMin = item.minSalePrice !== undefined && item.minSalePrice !== null
+        ? Number(item.minSalePrice)
+        : undefined;
+    const itemMax = item.maxSalePrice !== undefined && item.maxSalePrice !== null
+        ? Number(item.maxSalePrice)
+        : undefined;
+    const effectiveMin = unitMin !== undefined && Number.isFinite(unitMin) ? unitMin : itemMin;
+    const effectiveMax = unitMax !== undefined && Number.isFinite(unitMax) ? unitMax : itemMax;
+    const tolerance = 0.01;
+
+    if (effectiveMin !== undefined && Number.isFinite(effectiveMin) && baseUnitPrice + tolerance < effectiveMin) {
+        return {
+            ok: false,
+            code: 'BELOW_MIN_SALE_PRICE',
+            error: `سعر بيع الصنف "${item.name}" في الفاتورة ${invoice.id} أقل من الحد الأدنى المسموح للوحدة الأساسية (${effectiveMin}).`,
+            details: { invoiceId: invoice.id, itemId: item.id, baseUnitPrice, minSalePrice: effectiveMin },
+        };
+    }
+    if (effectiveMax !== undefined && Number.isFinite(effectiveMax) && baseUnitPrice - tolerance > effectiveMax) {
+        return {
+            ok: false,
+            code: 'ABOVE_MAX_SALE_PRICE',
+            error: `سعر بيع الصنف "${item.name}" في الفاتورة ${invoice.id} أعلى من الحد الأقصى المسموح للوحدة الأساسية (${effectiveMax}).`,
+            details: { invoiceId: invoice.id, itemId: item.id, baseUnitPrice, maxSalePrice: effectiveMax },
+        };
+    }
+
+    return { ok: true };
+}
+
+function validateInvoiceFields(invoice, kind, options) {
+    const itemMap = options && options.itemMap instanceof Map ? options.itemMap : null;
     if (!invoice || typeof invoice !== 'object' || Array.isArray(invoice)) {
         return { ok: false, code: 'INVALID_INVOICE', error: 'بيانات الفاتورة غير صالحة.' };
     }
@@ -195,6 +317,9 @@ function validateInvoiceFields(invoice, kind) {
             if (!Number.isFinite(discountPercent) || discountPercent < 0 || discountPercent > 100) {
                 return { ok: false, code: 'INVALID_INVOICE_DISCOUNT', error: `نسبة خصم غير صالحة في الفاتورة ${invoice.id}.` };
             }
+            const item = itemMap ? itemMap.get(line.itemId) : undefined;
+            const unitResult = validateInvoiceLinePricing(invoice, line, item, kind);
+            if (!unitResult.ok) return unitResult;
         }
     }
 
@@ -207,7 +332,11 @@ function validateInvoiceFields(invoice, kind) {
     return { ok: true };
 }
 
-function validateChangedInvoices(previousInvoices, nextInvoices, kind) {
+function validateChangedInvoices(previousInvoices, nextInvoices, kind, options) {
+    const items = options && Array.isArray(options.items) ? options.items : null;
+    const itemMap = items
+        ? new Map(items.filter((item) => item && typeof item.id === 'string').map((item) => [item.id, item]))
+        : null;
     const previousById = new Map();
     for (const invoice of asArray(previousInvoices)) {
         if (invoice && typeof invoice === 'object' && typeof invoice.id === 'string') {
@@ -218,7 +347,7 @@ function validateChangedInvoices(previousInvoices, nextInvoices, kind) {
         if (!invoice || typeof invoice !== 'object' || typeof invoice.id !== 'string') continue;
         const previous = previousById.get(invoice.id);
         if (previous && JSON.stringify(previous) === JSON.stringify(invoice)) continue;
-        const result = validateInvoiceFields(invoice, kind);
+        const result = validateInvoiceFields(invoice, kind, { itemMap });
         if (!result.ok) return result;
         const totalResult = validateInvoiceTotal(invoice, kind);
         if (!totalResult.ok) return totalResult;
@@ -662,7 +791,8 @@ function validateBusinessState(previousState, nextState, changedKeys) {
         const salesResult = validateChangedInvoices(
             previousState.erp_sales_invoices,
             nextState.erp_sales_invoices,
-            'sales'
+            'sales',
+            { items: nextState.erp_items }
         );
         if (!salesResult.ok) return salesResult;
     }
@@ -671,7 +801,8 @@ function validateBusinessState(previousState, nextState, changedKeys) {
         const purchaseResult = validateChangedInvoices(
             previousState.erp_purchase_invoices,
             nextState.erp_purchase_invoices,
-            'purchase'
+            'purchase',
+            { items: nextState.erp_items }
         );
         if (!purchaseResult.ok) return purchaseResult;
     }

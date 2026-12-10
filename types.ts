@@ -5,16 +5,38 @@ export interface ItemPriceLevel {
     price: number;
 }
 
+/** وحدة قياس للصنف (أساسية أو فرعية) مع معامل تحويل إلى الوحدة الأساسية. */
+export interface ItemUnit {
+    id: string;
+    name: string;
+    /** معامل التحويل إلى الوحدة الأساسية (مثال: كرتونة = 12 قطعة => factor=12). */
+    factor: number;
+    salePrice?: number;
+    purchasePrice?: number;
+    minSalePrice?: number;
+    maxSalePrice?: number;
+    isDefaultSale?: boolean;
+    isDefaultPurchase?: boolean;
+}
+
 export interface Item {
     id: string;
     name: string;
     description: string;
     sku: string;
     category: string;
-    stock: { [warehouseId: string]: number }; // Key is warehouse ID, value is quantity
+    stock: { [warehouseId: string]: number }; // Key is warehouse ID, value is quantity (base unit)
     reorderPoint: number;
     purchasePrice: number;
     salePrice: number;
+    /** اسم الوحدة الأساسية (مثل: قطعة). */
+    baseUnitName?: string;
+    /** حد أدنى لسعر بيع الوحدة الأساسية (اختياري). */
+    minSalePrice?: number;
+    /** حد أقصى لسعر بيع الوحدة الأساسية (اختياري). */
+    maxSalePrice?: number;
+    /** وحدات قياس إضافية/بديلة بمعامل تحويل. */
+    units?: ItemUnit[];
     priceLevels?: ItemPriceLevel[];
 }
 
@@ -130,8 +152,19 @@ export interface Customer {
 
 export interface InvoiceItem {
     itemId: string;
+    /** الكمية بالوحدة المختارة في الفاتورة (الوحدة الأساسية إذا لم تُحدد وحدة). */
     quantity: number;
+    /** سعر الوحدة المختارة في الفاتورة. */
     unitPrice: number;
+    /** الوحدة المستخدمة في الفاتورة (اسم/معرّف). إن غابت فهي الوحدة الأساسية. */
+    unitId?: string;
+    unitName?: string;
+    /** معامل تحويل الوحدة المختارة إلى الوحدة الأساسية (1 للوحدة الأساسية). */
+    unitFactor?: number;
+    /** سعر الوحدة الأساسية المكافئ (unitPrice / unitFactor) للتدقيق والتكلفة. */
+    baseUnitPrice?: number;
+    /** الكمية بالوحدة الأساسية (quantity * unitFactor) للحركة المخزنية والتقارير. */
+    baseQuantity?: number;
     discountPercent?: number;
     discountAmount?: number;
     /** علم داخلي: عدّل المستخدم السعر يدوياً فلا يُستبدل عند تغيير العميل أو المستوى. */

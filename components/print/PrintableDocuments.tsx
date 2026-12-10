@@ -359,7 +359,12 @@ const InvoicePages: React.FC<RenderPagesProps & { payload: InvoicePrintPayload }
                                             </div>
                                         )}
                                     </td>
-                                    <td className="py-1 text-center tabular-nums">{formatArabicNumber(line.quantity)}</td>
+                                    <td className="py-1 text-center tabular-nums">
+                                        {formatArabicNumber(line.quantity)}
+                                        {line.unitName && (
+                                            <span className="block text-[9px] text-gray-600">{line.unitName}</span>
+                                        )}
+                                    </td>
                                     <td className="py-1 text-left tabular-nums">{formatArabicAmount(line.unitPrice)}</td>
                                     <td className="py-1 text-left tabular-nums font-semibold">
                                         {formatArabicAmount(lineNet)}
@@ -588,6 +593,11 @@ const InvoicePages: React.FC<RenderPagesProps & { payload: InvoicePrintPayload }
                                                 )}
                                                 <td className="py-2 px-2 border-l border-gray-200 text-center tabular-nums font-medium">
                                                     {formatArabicNumber(line.quantity)}
+                                                    {line.unitName && line.unitFactor && line.unitFactor !== 1 && (
+                                                        <span className="block text-[10px] font-normal text-gray-500">
+                                                            {line.unitName}
+                                                        </span>
+                                                    )}
                                                 </td>
                                                 <td className="py-2 px-2 border-l border-gray-200 text-left tabular-nums">
                                                     {formatArabicAmount(line.unitPrice)} {currencySymbol}

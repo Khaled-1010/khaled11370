@@ -34,10 +34,30 @@ import {
     collectPricingLevelNames,
     DEFAULT_PRICING_LEVEL,
     normalizePricingLevelName,
-    resolveItemSalePrice,
 } from '../utils/pricing.ts';
+import {
+    findItemUnit,
+    fromBaseQuantity,
+    getDefaultPurchaseUnit,
+    getDefaultSaleUnit,
+    getEffectiveMaxSaleBase,
+    getEffectiveMinSaleBase,
+    getItemUnits,
+    getLineBaseQuantity,
+    getLineBaseUnitPrice,
+    getUnitMaxSalePrice,
+    getUnitMinSalePrice,
+    normalizeUnitFactor,
+    resolveLineUnit,
+    resolveUnitPurchasePrice,
+    resolveUnitSalePrice,
+    toBaseQuantity,
+    toBaseUnitPrice,
+    toDisplayLineValues,
+} from '../utils/units.ts';
 import type {
     Item,
+    ItemUnit,
     Warehouse,
     Customer,
     Supplier,
@@ -112,9 +132,22 @@ const mergeInvoiceLines = (source: InvoiceItem[]): InvoiceItem[] => {
         const existingIndex = indexByItemId.get(itemId);
         if (existingIndex !== undefined) {
             const existing = merged[existingIndex];
+            // الكميات قد تكون بوحدات مختلفة؛ نُوحّدها إلى وحدة البند الأول قبل الجمع.
+            const existingFactor = normalizeUnitFactor(existing.unitFactor ?? 1);
+            const incomingFactor = normalizeUnitFactor(line.unitFactor ?? 1);
+            const incomingInExistingUnit = fromBaseQuantity(
+                toBaseQuantity(quantity, incomingFactor),
+                existingFactor
+            );
+            const nextQuantity = (Number(existing.quantity) || 0) + incomingInExistingUnit;
             merged[existingIndex] = {
                 ...existing,
-                quantity: (Number(existing.quantity) || 0) + quantity,
+                quantity: nextQuantity,
+                // نُحدّث الكمية الأساسية حتى لا تبقى قيم قديمة بعد الدمج.
+                baseQuantity: toBaseQuantity(nextQuantity, existingFactor),
+                ...(existing.baseUnitPrice !== undefined
+                    ? { baseUnitPrice: toBaseUnitPrice(Number(existing.unitPrice) || 0, existingFactor) }
+                    : {}),
             };
             continue;
         }
@@ -998,13 +1031,40 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
     ].join('|');
     const lastBuilderSessionKeyRef = useRef('');
 
-    /** السعر التلقائي للبند حسب نوع الفاتورة ومستوى التسعير المختار. */
+    /** الوحدة الافتراضية للصنف حسب نوع الفاتورة، مع الرجوع للوحدة الأساسية. */
+    const getDefaultUnitForKind = (item: Item): ItemUnit =>
+        invoiceKind === 'sales' ? getDefaultSaleUnit(item) : getDefaultPurchaseUnit(item);
+
+    /** السعر التلقائي لوحدة محددة حسب نوع الفاتورة ومستوى التسعير المختار. */
+    const getAutoUnitPriceForUnit = (item: Item, unit: ItemUnit, levelName: string): number =>
+        invoiceKind === 'sales'
+            ? resolveUnitSalePrice(item, unit, levelName)
+            : resolveUnitPurchasePrice(item, unit);
+
+    /** السعر التلقائي للبند حسب الوحدة الافتراضية للصنف. */
     const getAutoUnitPrice = (itemId: string, levelName: string): number => {
         const item = items.find(i => i.id === itemId);
         if (!item) return 0;
-        return invoiceKind === 'sales'
-            ? resolveItemSalePrice(item, levelName)
-            : Math.max(0, Number(item.purchasePrice) || 0);
+        return getAutoUnitPriceForUnit(item, getDefaultUnitForKind(item), levelName);
+    };
+
+    const buildLineForItem = (
+        item: Item,
+        levelName: string,
+        overrides?: Partial<InvoiceItem> & { unit?: ItemUnit }
+    ): InvoiceItem => {
+        const unit = overrides?.unit ?? getDefaultUnitForKind(item);
+        return {
+            itemId: item.id,
+            quantity: overrides?.quantity ?? 1,
+            unitPrice:
+                overrides?.unitPrice ?? getAutoUnitPriceForUnit(item, unit, levelName),
+            unitId: unit.id,
+            unitName: unit.name,
+            unitFactor: unit.factor,
+            discountPercent: overrides?.discountPercent ?? 0,
+            priceManuallyEdited: overrides?.priceManuallyEdited ?? false,
+        };
     };
 
     useEffect(() => {
@@ -1115,14 +1175,28 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
             setErrorMessage('');
             setLines(
                 mergeInvoiceLines(
-                    inv.items.map(line => ({
-                        itemId: line.itemId,
-                        quantity: line.quantity,
-                        unitPrice: line.unitPrice,
-                        discountPercent: line.discountPercent ?? 0,
-                        // الفواتير القديمة بلا هذا العلم؛ نعتبر أسعارها قابلة لإعادة التسعير عند تغيير المستوى.
-                        priceManuallyEdited: line.priceManuallyEdited ?? false,
-                    }))
+                    inv.items.map(line => {
+                        const item = items.find(i => i.id === line.itemId);
+                        if (!item) {
+                            return {
+                                ...line,
+                                discountPercent: line.discountPercent ?? 0,
+                                priceManuallyEdited: line.priceManuallyEdited ?? false,
+                            };
+                        }
+                        const display = toDisplayLineValues(item, line);
+                        return {
+                            itemId: line.itemId,
+                            quantity: display.quantity,
+                            unitPrice: display.unitPrice,
+                            unitId: line.unitId ?? display.unit.id,
+                            unitName: line.unitName ?? display.unit.name,
+                            unitFactor: line.unitFactor ?? display.unit.factor,
+                            discountPercent: line.discountPercent ?? 0,
+                            // الفواتير القديمة بلا هذا العلم؛ نعتبر أسعارها قابلة لإعادة التسعير عند تغيير المستوى.
+                            priceManuallyEdited: line.priceManuallyEdited ?? false,
+                        };
+                    })
                 )
             );
             return;
@@ -1165,12 +1239,31 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
                 mergeInvoiceLines(
                     initialLines.map(line => {
                         const manuallyEdited = line.priceManuallyEdited ?? false;
+                        const item = items.find(i => i.id === line.itemId);
+                        if (!item) {
+                            return {
+                                ...line,
+                                unitPrice:
+                                    invoiceKind === 'sales' && !manuallyEdited
+                                        ? getAutoUnitPrice(line.itemId, defaultLevel)
+                                        : line.unitPrice,
+                                discountPercent: line.discountPercent ?? 0,
+                                priceManuallyEdited: manuallyEdited,
+                            };
+                        }
+                        const unit = line.unitName || line.unitId
+                            ? resolveLineUnit(item, line)
+                            : getDefaultUnitForKind(item);
                         return {
-                            ...line,
+                            itemId: line.itemId,
+                            quantity: line.quantity,
                             unitPrice:
                                 invoiceKind === 'sales' && !manuallyEdited
-                                    ? getAutoUnitPrice(line.itemId, defaultLevel)
+                                    ? getAutoUnitPriceForUnit(item, unit, defaultLevel)
                                     : line.unitPrice,
+                            unitId: unit.id,
+                            unitName: unit.name,
+                            unitFactor: unit.factor,
                             discountPercent: line.discountPercent ?? 0,
                             priceManuallyEdited: manuallyEdited,
                         };
@@ -1178,19 +1271,7 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
                 )
             );
         } else {
-            setLines(
-                firstItem
-                    ? [
-                          {
-                              itemId: firstItem.id,
-                              quantity: 1,
-                              unitPrice: getAutoUnitPrice(firstItem.id, defaultLevel),
-                              discountPercent: 0,
-                              priceManuallyEdited: false,
-                          },
-                      ]
-                    : []
-            );
+            setLines(firstItem ? [buildLineForItem(firstItem, defaultLevel)] : []);
         }
     }, [builderSessionKey]);
 
@@ -1198,11 +1279,14 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
     const computedLines = lines.map(line => {
         const qty = Math.max(0, Number(line.quantity) || 0);
         const price = Math.max(0, Number(line.unitPrice) || 0);
+        const factor = normalizeUnitFactor(line.unitFactor ?? 1);
+        const baseQty = toBaseQuantity(qty, factor);
+        const basePrice = toBaseUnitPrice(price, factor);
         const pct = Math.min(100, Math.max(0, Number(line.discountPercent) || 0));
         const lineGross = round2(qty * price);
         const lineDiscount = round2(lineGross * (pct / 100));
         const lineNet = round2(lineGross - lineDiscount);
-        return { line, qty, price, pct, lineGross, lineDiscount, lineNet };
+        return { line, qty, price, factor, baseQty, basePrice, pct, lineGross, lineDiscount, lineNet };
     });
 
     const grossItemsTotal = round2(computedLines.reduce((s, r) => s + r.lineGross, 0));
@@ -1232,7 +1316,7 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
         if (!editingInvoice || invoiceKind !== 'sales' || oldWhIdForDraft !== warehouseId) return {};
         const map: Record<string, number> = {};
         for (const line of editingInvoice.invoice.items) {
-            map[line.itemId] = (map[line.itemId] || 0) + line.quantity;
+            map[line.itemId] = (map[line.itemId] || 0) + getLineBaseQuantity(line);
         }
         return map;
     }, [editingInvoice, invoiceKind, oldWhIdForDraft, warehouseId]);
@@ -1325,7 +1409,10 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
         setLines(prev =>
             prev.map(line => {
                 if (line.priceManuallyEdited) return line;
-                const nextPrice = getAutoUnitPrice(line.itemId, normalized);
+                const item = items.find(i => i.id === line.itemId);
+                if (!item) return line;
+                const unit = resolveLineUnit(item, line);
+                const nextPrice = getAutoUnitPriceForUnit(item, unit, normalized);
                 return Math.abs(nextPrice - (Number(line.unitPrice) || 0)) < 0.005
                     ? line
                     : { ...line, unitPrice: nextPrice };
@@ -1360,16 +1447,7 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
                         : line
                 );
             }
-            return [
-                ...prev,
-                {
-                    itemId: nextItem.id,
-                    quantity: 1,
-                    unitPrice: getAutoUnitPrice(nextItem.id, pricingLevelName),
-                    discountPercent: 0,
-                    priceManuallyEdited: false,
-                },
-            ];
+            return [...prev, buildLineForItem(nextItem, pricingLevelName)];
         });
         setErrorMessage('');
         requestAnimationFrame(() => linesEndRef.current?.scrollIntoView({ block: 'nearest' }));
@@ -1385,31 +1463,56 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
             if (field === 'itemId') {
                 const nextItemId = String(value);
                 if (!nextItemId) return prev;
+                const nextItem = items.find(item => item.id === nextItemId);
+                if (!nextItem) return prev;
                 const duplicateIndex = prev.findIndex(
                     (other, idx) => idx !== index && other.itemId === nextItemId
                 );
                 if (duplicateIndex >= 0) {
-                    const movedQuantity = Number(prev[index]?.quantity) || 0;
+                    const moved = prev[index];
+                    const existing = prev[duplicateIndex];
+                    const existingFactor = normalizeUnitFactor(existing.unitFactor ?? 1);
+                    const movedBaseQty = toBaseQuantity(
+                        Number(moved?.quantity) || 0,
+                        normalizeUnitFactor(moved?.unitFactor ?? 1)
+                    );
+                    const nextQuantity =
+                        (Number(existing.quantity) || 0) + fromBaseQuantity(movedBaseQty, existingFactor);
                     const nextLines = [...prev];
-                    const existing = nextLines[duplicateIndex];
                     nextLines[duplicateIndex] = {
                         ...existing,
-                        quantity: (Number(existing.quantity) || 0) + movedQuantity,
+                        quantity: nextQuantity,
+                        ...(existing.baseQuantity !== undefined
+                            ? { baseQuantity: toBaseQuantity(nextQuantity, existingFactor) }
+                            : {}),
                     };
                     nextLines.splice(index, 1);
                     return nextLines;
                 }
+                const nextLine = buildLineForItem(nextItem, pricingLevelName, {
+                    quantity: Number(prev[index]?.quantity) || 1,
+                    discountPercent: prev[index]?.discountPercent ?? 0,
+                });
+                return prev.map((line, idx) => (idx === index ? nextLine : line));
             }
 
             return prev.map((line, idx) => {
                 if (idx !== index) return line;
-                if (field === 'itemId') {
-                    const nextItemId = String(value);
+                if (field === 'unitId') {
+                    const item = items.find(i => i.id === line.itemId);
+                    if (!item) return line;
+                    const selectedUnitId = String(value);
+                    const unit =
+                        selectedUnitId && selectedUnitId === line.unitId
+                            ? resolveLineUnit(item, line)
+                            : findItemUnit(item, selectedUnitId);
                     return {
                         ...line,
-                        itemId: nextItemId,
-                        unitPrice: getAutoUnitPrice(nextItemId, pricingLevelName),
-                        // تغيير الصنف يعني إعادة تسعيره تلقائياً حسب المستوى الحالي.
+                        unitId: unit.id,
+                        unitName: unit.name,
+                        unitFactor: unit.factor,
+                        // تغيير الوحدة يستلزم إعادة تسعير البند تلقائياً حسب سعر الوحدة الجديدة.
+                        unitPrice: getAutoUnitPriceForUnit(item, unit, pricingLevelName),
                         priceManuallyEdited: false,
                     };
                 }
@@ -1418,7 +1521,7 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
                     return { ...line, discountPercent: clamped };
                 }
                 if (field === 'unitPrice') {
-                    return { ...line, unitPrice: Number(value), priceManuallyEdited: true };
+                    return { ...line, unitPrice: Math.max(0, Number(value) || 0), priceManuallyEdited: true };
                 }
                 return {
                     ...line,
@@ -1496,9 +1599,48 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
                 setErrorMessage('يرجى التحقق من صحة الأصناف والكميات والأسعار ونسب الخصم في جميع البنود.');
                 return;
             }
-            if (!items.some(item => item.id === line.itemId)) {
+            const targetItem = items.find(item => item.id === line.itemId);
+            if (!targetItem) {
                 setErrorMessage('أحد بنود الفاتورة يشير إلى صنف غير موجود؛ يرجى اختيار صنف آخر.');
                 return;
+            }
+            const unit = resolveLineUnit(targetItem, line);
+            if (line.unitId && unit.id !== line.unitId) {
+                setErrorMessage(
+                    `الوحدة المختارة للصنف "${targetItem.name}" لم تعد موجودة؛ يرجى إعادة اختيار الوحدة.`
+                );
+                return;
+            }
+            // نعتمد معامل التحويل المثبت في البند إن وُجد، ليبقى متسقاً مع الكميات المحفوظة.
+            const declaredFactor = line.unitFactor === undefined || line.unitFactor === null
+                ? normalizeUnitFactor(unit.factor)
+                : Number(line.unitFactor);
+            if (!Number.isFinite(declaredFactor) || declaredFactor <= 0) {
+                setErrorMessage(`معامل تحويل الوحدة للصنف "${targetItem.name}" غير صالح.`);
+                return;
+            }
+            const factor = declaredFactor;
+            if (invoiceKind === 'sales') {
+                const unitForLimits = { ...unit, factor };
+                const basePrice = toBaseUnitPrice(line.unitPrice, factor);
+                const minBase = getEffectiveMinSaleBase(targetItem, unitForLimits);
+                const maxBase = getEffectiveMaxSaleBase(targetItem, unitForLimits);
+                if (minBase !== undefined && basePrice + 0.000001 < minBase) {
+                    setErrorMessage(
+                        `سعر بيع الصنف "${targetItem.name}" بوحدة "${unit.name}" أقل من الحد الأدنى المسموح (${formatMoney(
+                            minBase * factor
+                        )} ${currencySymbol} للوحدة، أي ${formatMoney(minBase)} ${currencySymbol} للوحدة الأساسية).`
+                    );
+                    return;
+                }
+                if (maxBase !== undefined && basePrice - 0.000001 > maxBase) {
+                    setErrorMessage(
+                        `سعر بيع الصنف "${targetItem.name}" بوحدة "${unit.name}" أعلى من الحد الأقصى المسموح (${formatMoney(
+                            maxBase * factor
+                        )} ${currencySymbol} للوحدة، أي ${formatMoney(maxBase)} ${currencySymbol} للوحدة الأساسية).`
+                    );
+                    return;
+                }
             }
         }
         for (const exp of extraExpenses) {
@@ -1532,14 +1674,22 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
 
         const newQtyByItem: Record<string, number> = {};
         for (const line of lines) {
-            newQtyByItem[line.itemId] = (newQtyByItem[line.itemId] || 0) + line.quantity;
+            const item = items.find(i => i.id === line.itemId);
+            const resolvedFactor = item
+                ? normalizeUnitFactor(resolveLineUnit(item, line).factor)
+                : normalizeUnitFactor(line.unitFactor ?? 1);
+            const factor = line.unitFactor === undefined || line.unitFactor === null
+                ? resolvedFactor
+                : normalizeUnitFactor(line.unitFactor);
+            newQtyByItem[line.itemId] =
+                (newQtyByItem[line.itemId] || 0) + toBaseQuantity(Number(line.quantity) || 0, factor);
         }
 
         const oldWhId = editingInvoice?.invoice.warehouseId || defaultWhId;
         const oldQtyByItem: Record<string, number> = {};
         if (editingInvoice) {
             for (const line of editingInvoice.invoice.items) {
-                oldQtyByItem[line.itemId] = (oldQtyByItem[line.itemId] || 0) + line.quantity;
+                oldQtyByItem[line.itemId] = (oldQtyByItem[line.itemId] || 0) + getLineBaseQuantity(line);
             }
         }
 
@@ -1608,10 +1758,16 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
                 }
 
                 const lastLineForPrice = [...lines].reverse().find(l => l.itemId === item.id);
+                const lastLineBasePrice = lastLineForPrice
+                    ? toBaseUnitPrice(
+                          Number(lastLineForPrice.unitPrice) || 0,
+                          normalizeUnitFactor(resolveLineUnit(item, lastLineForPrice).factor)
+                      )
+                    : 0;
                 return {
                     ...item,
-                    ...(invoiceKind === 'purchase' && lastLineForPrice && lastLineForPrice.unitPrice > 0
-                        ? { purchasePrice: lastLineForPrice.unitPrice }
+                    ...(invoiceKind === 'purchase' && lastLineForPrice && lastLineBasePrice > 0
+                        ? { purchasePrice: lastLineBasePrice }
                         : {}),
                     stock: nextStock,
                 };
@@ -1634,6 +1790,11 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
             itemId: r.line.itemId,
             quantity: r.qty,
             unitPrice: r.price,
+            unitId: r.line.unitId,
+            unitName: r.line.unitName,
+            unitFactor: r.factor,
+            baseUnitPrice: r.basePrice,
+            baseQuantity: r.baseQty,
             ...(r.pct > 0 ? { discountPercent: r.pct, discountAmount: r.lineDiscount } : {}),
             ...(r.line.priceManuallyEdited ? { priceManuallyEdited: true } : {}),
         }));
@@ -1660,7 +1821,7 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
             date: txDateIso,
             type: invoiceKind === 'sales' ? 'إذن صرف' : 'إذن إضافة',
             itemId: line.itemId,
-            quantity: line.quantity,
+            quantity: getLineBaseQuantity(line),
             warehouseId,
             reference: invoiceId,
             ...(currentUserName ? { performedBy: currentUserName } : {}),
@@ -2238,6 +2399,7 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
                                 <tr>
                                     <th className="p-3 w-10">#</th>
                                     <th className="p-3 min-w-[220px]">الصنف</th>
+                                    <th className="p-3 w-28 text-center">الوحدة</th>
                                     <th className="p-3 w-24 text-center">الكمية</th>
                                     <th className="p-3 w-32 text-center">سعر الوحدة</th>
                                     <th className="p-3 w-28 text-center">خصم %</th>
@@ -2248,13 +2410,21 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
                             <tbody className="divide-y divide-gray-700/70">
                                 {computedLines.length === 0 && (
                                     <tr>
-                                        <td colSpan={7} className="p-8 text-center text-sm text-gray-400">
+                                        <td colSpan={8} className="p-8 text-center text-sm text-gray-400">
                                             لا توجد بنود في الفاتورة بعد. اضغط «إضافة بند» لبدء إدخال الأصناف.
                                         </td>
                                     </tr>
                                 )}
-                                {computedLines.map(({ line, pct, lineDiscount, lineNet }, idx) => {
+                                {computedLines.map(({ line, qty, factor, baseQty, basePrice, pct, lineDiscount, lineNet }, idx) => {
                                     const itemObj = items.find(i => i.id === line.itemId);
+                                    const lineUnit = itemObj ? resolveLineUnit(itemObj, line) : undefined;
+                                    const unitOptions = itemObj ? getItemUnits(itemObj) : [];
+                                    const unitMin = itemObj && lineUnit ? getUnitMinSalePrice(itemObj, lineUnit) : undefined;
+                                    const unitMax = itemObj && lineUnit ? getUnitMaxSalePrice(itemObj, lineUnit) : undefined;
+                                    const priceOutOfLimits =
+                                        invoiceKind === 'sales' &&
+                                        ((unitMin !== undefined && (Number(line.unitPrice) || 0) + 0.000001 < unitMin) ||
+                                            (unitMax !== undefined && (Number(line.unitPrice) || 0) - 0.000001 > unitMax));
                                     const avail =
                                         (itemObj?.stock[warehouseId] || 0) +
                                         (itemObj ? restoredQtyByItem[itemObj.id] || 0 : 0);
@@ -2283,6 +2453,7 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
                                             : 'bg-gray-800/40';
                                     const effectiveUnitAfterDisc =
                                         (Number(line.unitPrice) || 0) * (1 - pct / 100);
+                                    const effectiveBaseAfterDisc = toBaseUnitPrice(effectiveUnitAfterDisc, factor);
                                     return (
                                         <tr key={idx} className={`${trToneClass} align-top transition-colors`}>
                                             <td className="p-3 pt-4 tabular-nums text-gray-400">
@@ -2322,15 +2493,57 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
                                                 )}
                                             </td>
                                             <td className="p-3">
+                                                <select
+                                                    value={lineUnit?.id || '__base__'}
+                                                    onChange={e => handleLineChange(idx, 'unitId', e.target.value)}
+                                                    aria-label={`وحدة البند ${idx + 1}`}
+                                                    className="w-full bg-gray-900 text-white px-2 py-1.5 rounded-md border border-gray-700 focus:ring-2 focus:ring-indigo-500 focus:outline-none text-xs"
+                                                >
+                                                    {unitOptions.map(unit => (
+                                                        <option key={unit.id} value={unit.id}>
+                                                            {unit.name}
+                                                            {unit.factor !== 1 ? ` (${formatArabicNumber(unit.factor)})` : ''}
+                                                        </option>
+                                                    ))}
+                                                    {lineUnit &&
+                                                        !unitOptions.some(unit => unit.id === lineUnit.id) && (
+                                                            <option value={lineUnit.id}>
+                                                                {lineUnit.name} (محذوفة من الصنف)
+                                                            </option>
+                                                        )}
+                                                </select>
+                                                {factor !== 1 && (
+                                                    <p className="text-[11px] text-gray-400 mt-1 text-center tabular-nums">
+                                                        1 {lineUnit?.name || 'وحدة'} = {formatArabicNumber(factor)}{' '}
+                                                        {itemObj?.baseUnitName || 'قطعة'}
+                                                    </p>
+                                                )}
+                                            </td>
+                                            <td className="p-3">
                                                 <ArabicNumberInput
-                                                    min={1}
+                                                    min={0.000001}
                                                     step={1}
-                                                    allowDecimal={false}
+                                                    allowDecimal
                                                     value={line.quantity}
                                                     onValueChange={val => handleLineChange(idx, 'quantity', val)}
                                                     aria-label={`كمية البند ${idx + 1}`}
                                                     className="w-full bg-gray-900 text-white px-2.5 py-1.5 rounded-md border border-gray-700 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                                                 />
+                                                {factor !== 1 && baseQty > 0 && (
+                                                    <p className="text-[11px] text-indigo-300 mt-1 text-center font-mono tabular-nums">
+                                                        = {formatArabicNumber(baseQty)} {itemObj?.baseUnitName || 'قطعة'}
+                                                    </p>
+                                                )}
+                                                {factor !== 1 && invoiceKind === 'sales' && itemObj && (
+                                                    <p className="text-[10px] text-gray-500 mt-0.5 text-center font-mono tabular-nums">
+                                                        المتاح: {formatArabicNumber(itemObj.stock[warehouseId] || 0)}{' '}
+                                                        {itemObj.baseUnitName || 'قطعة'} ≈{' '}
+                                                        {formatArabicNumber(
+                                                            (itemObj.stock[warehouseId] || 0) / factor
+                                                        )}{' '}
+                                                        {lineUnit?.name || 'وحدة'}
+                                                    </p>
+                                                )}
                                             </td>
                                             <td className="p-3">
                                                 <ArabicNumberInput
@@ -2339,8 +2552,26 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
                                                     value={line.unitPrice}
                                                     onValueChange={val => handleLineChange(idx, 'unitPrice', val)}
                                                     aria-label={`سعر الوحدة للبند ${idx + 1}`}
-                                                    className="w-full bg-gray-900 text-white px-2.5 py-1.5 rounded-md border border-gray-700 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                                                    className={`w-full bg-gray-900 text-white px-2.5 py-1.5 rounded-md border focus:ring-2 focus:ring-indigo-500 focus:outline-none ${
+                                                        priceOutOfLimits ? 'border-red-500' : 'border-gray-700'
+                                                    }`}
                                                 />
+                                                {invoiceKind === 'sales' && (unitMin !== undefined || unitMax !== undefined) && (
+                                                    <p
+                                                        className={`text-[10px] mt-1 text-center font-mono tabular-nums ${
+                                                            priceOutOfLimits ? 'text-red-400 font-semibold' : 'text-gray-500'
+                                                        }`}
+                                                    >
+                                                        الحدود:{' '}
+                                                        {unitMin !== undefined ? formatMoney(unitMin) : '—'} إلى{' '}
+                                                        {unitMax !== undefined ? formatMoney(unitMax) : '—'}
+                                                    </p>
+                                                )}
+                                                {factor !== 1 && basePrice > 0 && (
+                                                    <p className="text-[10px] text-gray-500 mt-0.5 text-center font-mono tabular-nums">
+                                                        مكافئ الأساس: {formatMoney(basePrice)}
+                                                    </p>
+                                                )}
                                                 {invoiceKind === 'sales' && line.priceManuallyEdited && (
                                                     <p className="text-[11px] text-indigo-300 mt-1 text-center">
                                                         سعر يدوي — لا يتغير مع المستوى
@@ -2349,16 +2580,16 @@ const InvoiceBuilderModal: React.FC<InvoiceBuilderModalProps> = ({
                                                 {invoiceKind === 'purchase' &&
                                                     itemObj &&
                                                     line.unitPrice > 0 &&
-                                                    Math.abs(line.unitPrice - itemObj.purchasePrice) > 0.01 && (
+                                                    Math.abs(basePrice - itemObj.purchasePrice) > 0.01 && (
                                                         <p className="text-[11px] text-amber-400 mt-1 text-center tabular-nums">
-                                                            السابق: {formatMoney(itemObj.purchasePrice)}
+                                                            السابق: {formatMoney(itemObj.purchasePrice)} للأساس
                                                         </p>
                                                     )}
                                                 {canViewCosts &&
                                                     invoiceKind === 'sales' &&
                                                     itemObj &&
-                                                    effectiveUnitAfterDisc > 0 &&
-                                                    effectiveUnitAfterDisc < itemObj.purchasePrice && (
+                                                    effectiveBaseAfterDisc > 0 &&
+                                                    effectiveBaseAfterDisc < itemObj.purchasePrice && (
                                                         <p className="text-[11px] text-amber-400 mt-1 text-center tabular-nums">
                                                             أقل من التكلفة ({formatMoney(itemObj.purchasePrice)})
                                                         </p>

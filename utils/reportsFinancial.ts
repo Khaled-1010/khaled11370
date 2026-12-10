@@ -10,6 +10,7 @@ import {
     round2,
 } from './erpIntegrity.ts';
 import { formatArabicAmount, formatArabicNumber, formatArabicPercent, toArabicDigits } from './arabicNumbers.ts';
+import { getLineBaseQuantity, getLineBaseUnitPrice } from './units.ts';
 import {
     cellAmount,
     cellCode,
@@ -929,12 +930,12 @@ export function generateFinancialReport(
                     netSales: 0,
                     invoices: new Set<string>(),
                 };
-                cur.qty += line.quantity;
+                cur.qty += getLineBaseQuantity(line);
                 cur.netSales = round2(cur.netSales + netLine);
                 cur.invoices.add(inv.id);
                 byItem.set(line.itemId, cur);
 
-                grandQty += line.quantity;
+                grandQty += getLineBaseQuantity(line);
                 grandNet = round2(grandNet + netLine);
             }
         }
@@ -1124,7 +1125,7 @@ export function generateFinancialReport(
                 const discPct = Math.min(100, Math.max(0, Number(line.discountPercent) || 0));
                 const netLineRev = round2(line.quantity * line.unitPrice * (1 - discPct / 100) * invDiscRatio);
                 const unitCost = Number(it?.purchasePrice ?? 0);
-                const lineCogs = round2(line.quantity * unitCost);
+                const lineCogs = round2(getLineBaseQuantity(line) * unitCost);
                 if (!matchesSearch(filters.searchQuery, [it?.name, it?.sku, inv.id])) continue;
 
                 const cur = rowsMap.get(line.itemId) || {
@@ -1134,12 +1135,12 @@ export function generateFinancialReport(
                     netRevenue: 0,
                     cogs: 0,
                 };
-                cur.qty += line.quantity;
+                cur.qty += getLineBaseQuantity(line);
                 cur.netRevenue = round2(cur.netRevenue + netLineRev);
                 cur.cogs = round2(cur.cogs + lineCogs);
                 rowsMap.set(line.itemId, cur);
 
-                grandQty += line.quantity;
+                grandQty += getLineBaseQuantity(line);
                 grandRev = round2(grandRev + netLineRev);
                 grandCogs = round2(grandCogs + lineCogs);
             }
@@ -1472,12 +1473,12 @@ export function generateFinancialReport(
                     netCost: 0,
                     count: 0,
                 };
-                cur.qty += line.quantity;
+                cur.qty += getLineBaseQuantity(line);
                 cur.netCost = round2(cur.netCost + net);
                 cur.count += 1;
                 bySupItem.set(key, cur);
 
-                grandQty += line.quantity;
+                grandQty += getLineBaseQuantity(line);
                 grandNet = round2(grandNet + net);
             }
         }
@@ -1645,7 +1646,7 @@ export function generateFinancialReport(
                 if (!matchesSearch(filters.searchQuery, [inv.id, supName, it.name, it.sku])) return;
 
                 const refCost = round2(it.purchasePrice);
-                const actualPrice = round2(line.unitPrice);
+                const actualPrice = round2(getLineBaseUnitPrice(line));
                 const diff = round2(actualPrice - refCost);
                 const pct = refCost > 0 ? (diff / refCost) * 100 : 0;
                 if (Math.abs(diff) > 0.01) varianceCount += 1;
@@ -1657,7 +1658,7 @@ export function generateFinancialReport(
                         invId: cellCode(inv.id, { drilldown: { kind: 'purchase_invoice', invoiceId: inv.id } }),
                         supplier: cellText(supName),
                         item: cellText(it.name),
-                        qty: cellNumber(line.quantity),
+                        qty: cellNumber(getLineBaseQuantity(line)),
                         refCost: cellAmount(refCost, currency),
                         actualPrice: cellAmount(actualPrice, currency),
                         diff: cellAmount(diff, currency, { tone: diff > 0.01 ? 'negative' : diff < -0.01 ? 'positive' : 'muted' }),

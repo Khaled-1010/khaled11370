@@ -256,3 +256,135 @@ test('legacy broken references stay tolerated while unrelated stores change', ()
     const next = { ...legacy, erp_items: [{ id: 'i1', name: 'i1', stock: {} }] };
     assert.equal(validateBusinessState(legacy, next, ['erp_items']).ok, true);
 });
+
+function unitState(overrides = {}) {
+    const previous = emptyState();
+    const item = {
+        id: 'i1',
+        name: 'كرتونة تجريبية',
+        stock: { w1: 1000 },
+        baseUnitName: 'قطعة',
+        salePrice: 10,
+        purchasePrice: 8,
+        minSalePrice: 9,
+        maxSalePrice: 12,
+        units: [
+            {
+                id: 'u12',
+                name: 'كرتونة',
+                factor: 12,
+                salePrice: 120,
+                minSalePrice: 108,
+                maxSalePrice: 144,
+            },
+        ],
+        ...(overrides.item || {}),
+    };
+    return {
+        previous,
+        next: {
+            ...previous,
+            erp_warehouses: [{ id: 'w1' }],
+            erp_customers: [{ id: 'c1' }],
+            erp_items: [item],
+            erp_sales_invoices: [
+                {
+                    id: 'S-1',
+                    customerId: 'c1',
+                    warehouseId: 'w1',
+                    items: [
+                        {
+                            itemId: 'i1',
+                            quantity: 2,
+                            unitPrice: 120,
+                            unitId: 'u12',
+                            unitName: 'كرتونة',
+                            unitFactor: 12,
+                            baseQuantity: 24,
+                            baseUnitPrice: 10,
+                            ...(overrides.line || {}),
+                        },
+                    ],
+                    subtotal: 240,
+                    total: 240,
+                    ...(overrides.invoice || {}),
+                },
+            ],
+        },
+    };
+}
+
+test('unit conversion and base quantity on invoice lines must be internally consistent', () => {
+    const { previous, next } = unitState();
+    assert.equal(validateBusinessState(previous, next, ['erp_sales_invoices']).ok, true);
+
+    const mismatched = unitState({ line: { baseQuantity: 12 } });
+    assert.equal(
+        validateBusinessState(mismatched.previous, mismatched.next, ['erp_sales_invoices']).code,
+        'INVALID_INVOICE_UNIT'
+    );
+
+    const badFactor = unitState({ line: { unitFactor: 0 } });
+    assert.equal(
+        validateBusinessState(badFactor.previous, badFactor.next, ['erp_sales_invoices']).code,
+        'INVALID_INVOICE_UNIT'
+    );
+});
+
+test('sales invoice prices are checked against per-unit and base sale price limits', () => {
+    const belowMin = unitState({ line: { unitPrice: 100, baseUnitPrice: 100 / 12 } });
+    assert.equal(
+        validateBusinessState(belowMin.previous, belowMin.next, ['erp_sales_invoices']).code,
+        'BELOW_MIN_SALE_PRICE'
+    );
+
+    const aboveMax = unitState({ line: { unitPrice: 200, baseUnitPrice: 200 / 12 } });
+    assert.equal(
+        validateBusinessState(aboveMax.previous, aboveMax.next, ['erp_sales_invoices']).code,
+        'ABOVE_MAX_SALE_PRICE'
+    );
+
+    const withinLimits = unitState({ line: { unitPrice: 132, baseUnitPrice: 11 } });
+    assert.equal(validateBusinessState(withinLimits.previous, withinLimits.next, ['erp_sales_invoices']).ok, true);
+});
+
+test('purchase invoices accept unit conversions without applying sale price limits', () => {
+    const previous = emptyState();
+    const next = {
+        ...previous,
+        erp_warehouses: [{ id: 'w1' }],
+        erp_suppliers: [{ id: 's1' }],
+        erp_items: [
+            {
+                id: 'i1',
+                name: 'صنف',
+                stock: { w1: 100 },
+                baseUnitName: 'قطعة',
+                minSalePrice: 100,
+                maxSalePrice: 200,
+                units: [{ id: 'u12', name: 'كرتونة', factor: 12 }],
+            },
+        ],
+        erp_purchase_invoices: [
+            {
+                id: 'P-1',
+                supplierId: 's1',
+                warehouseId: 'w1',
+                items: [
+                    {
+                        itemId: 'i1',
+                        quantity: 3,
+                        unitPrice: 60,
+                        unitId: 'u12',
+                        unitFactor: 12,
+                        baseQuantity: 36,
+                        baseUnitPrice: 5,
+                    },
+                ],
+                subtotal: 180,
+                total: 180,
+            },
+        ],
+    };
+    assert.equal(validateBusinessState(previous, next, ['erp_purchase_invoices']).ok, true);
+});

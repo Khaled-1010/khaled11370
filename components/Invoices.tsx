@@ -22,6 +22,7 @@ import {
     resolveCoreAccountIds,
 } from '../utils/erpIntegrity.ts';
 import { getAllowedWarehousesForUser } from '../utils/rbac.ts';
+import { getLineBaseQuantity } from '../utils/units.ts';
 import { exportWorkbookToXlsx, type ExcelCellInput } from '../utils/excelExport.ts';
 import InvoiceBuilderModal, { type EditableInvoiceRecord } from './InvoiceBuilderModal.tsx';
 import InvoicePreviewModal, { type UnifiedInvoiceRecord } from './InvoicePreviewModal.tsx';
@@ -310,7 +311,7 @@ const Invoices: React.FC<InvoicesProps> = ({
                 date: inv.date,
                 partyName: customer?.name || 'عميل نقدي',
                 itemsCount: inv.items.length,
-                totalQty: inv.items.reduce((s, l) => s + l.quantity, 0),
+                totalQty: inv.items.reduce((s, l) => s + getLineBaseQuantity(l), 0),
                 subtotal: round2(inv.subtotal ?? inv.items.reduce((s, l) => s + l.quantity * l.unitPrice, 0)),
                 discount: round2(inv.discount ?? 0),
                 taxAmount: round2(inv.taxAmount ?? 0),
@@ -348,7 +349,7 @@ const Invoices: React.FC<InvoicesProps> = ({
                 date: inv.date,
                 partyName: supplier?.name || 'مورد عام',
                 itemsCount: inv.items.length,
-                totalQty: inv.items.reduce((s, l) => s + l.quantity, 0),
+                totalQty: inv.items.reduce((s, l) => s + getLineBaseQuantity(l), 0),
                 subtotal: round2(inv.subtotal ?? inv.items.reduce((s, l) => s + l.quantity * l.unitPrice, 0)),
                 discount: round2(inv.discount ?? 0),
                 taxAmount: round2(inv.taxAmount ?? 0),
@@ -668,7 +669,7 @@ const Invoices: React.FC<InvoicesProps> = ({
         const whId = targetInv.warehouseId || settings?.defaultWarehouseId || warehouses[0]?.id || '';
         const qtyByItem: Record<string, number> = {};
         for (const line of targetInv.items) {
-            qtyByItem[line.itemId] = (qtyByItem[line.itemId] || 0) + line.quantity;
+            qtyByItem[line.itemId] = (qtyByItem[line.itemId] || 0) + getLineBaseQuantity(line);
         }
 
         if (kind === 'purchase' && whId) {
@@ -847,6 +848,8 @@ const Invoices: React.FC<InvoicesProps> = ({
             'SKU',
             'اسم الصنف',
             'الكمية',
+            'الوحدة',
+            `الكمية بالوحدة الأساسية`,
             `سعر الوحدة (${currencySymbol})`,
             `الإجمالي (${currencySymbol})`,
         ];
@@ -863,6 +866,8 @@ const Invoices: React.FC<InvoicesProps> = ({
                     it?.sku || '',
                     it?.name || line.itemId,
                     line.quantity,
+                    line.unitName || it?.baseUnitName || 'قطعة',
+                    getLineBaseQuantity(line),
                     round2(line.unitPrice),
                     round2(line.quantity * line.unitPrice),
                 ]);

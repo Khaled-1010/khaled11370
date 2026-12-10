@@ -318,7 +318,12 @@ const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
                                             <td className="py-3 px-2 tabular-nums text-gray-500">{formatArabicNumber(index + 1)}</td>
                                             <td className="py-3 px-2 font-semibold text-gray-900">{itemObj?.name || 'صنف غير معروف'}</td>
                                             <td className="py-3 px-2 font-mono text-xs text-gray-600">{itemObj?.sku ? toArabicDigits(itemObj.sku) : '—'}</td>
-                                            <td className="py-3 px-2 text-center tabular-nums">{formatArabicNumber(line.quantity)}</td>
+                                            <td className="py-3 px-2 text-center tabular-nums">
+                                                {formatArabicNumber(line.quantity)}
+                                                {line.unitName && line.unitFactor && line.unitFactor !== 1 && (
+                                                    <span className="block text-[10px] text-gray-500">{line.unitName}</span>
+                                                )}
+                                            </td>
                                             <td className="py-3 px-2 text-left tabular-nums">{formatArabicAmount(line.unitPrice)} {currencySymbol}</td>
                                             {hasLineDiscounts && (
                                                 <td className="py-3 px-2 text-center tabular-nums text-xs">

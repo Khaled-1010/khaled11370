@@ -23,6 +23,7 @@ import {
     mergeWithDefaultRoles,
     normalizeUsers,
 } from './rbac.ts';
+import { getLineBaseQuantity } from './units.ts';
 
 export function round2(n: number): number {
     return Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
@@ -1313,7 +1314,7 @@ export function repairSystemIntegrity(state: SystemStateBundle): {
                 date: `${inv.date.slice(0, 10)}T12:00:00Z`,
                 type: 'إذن صرف',
                 itemId: line.itemId,
-                quantity: line.quantity,
+                quantity: getLineBaseQuantity(line),
                 warehouseId: whId,
                 reference: inv.id,
                 notes: `مزامنة سجل حركة فاتورة المبيعات ${inv.id}`,
@@ -1330,7 +1331,7 @@ export function repairSystemIntegrity(state: SystemStateBundle): {
                 date: `${inv.date.slice(0, 10)}T12:00:00Z`,
                 type: 'إذن إضافة',
                 itemId: line.itemId,
-                quantity: line.quantity,
+                quantity: getLineBaseQuantity(line),
                 warehouseId: whId,
                 reference: inv.id,
                 notes: `مزامنة سجل حركة فاتورة المشتريات ${inv.id}`,

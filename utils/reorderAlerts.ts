@@ -1,5 +1,6 @@
 import type { AppSettings, InvoiceItem, Item, Warehouse } from '../types.ts';
 import { getStorageAuthHeaders } from './storageBridge.ts';
+import { getLineBaseQuantity } from './units.ts';
 
 export interface ReorderEmailItemPayload {
     id: string;
@@ -107,7 +108,7 @@ export function evaluateSalesInvoiceDraftAlerts(params: {
         }
         requestedByItem.set(
             line.itemId,
-            (requestedByItem.get(line.itemId) || 0) + Math.max(0, Number(line.quantity) || 0)
+            (requestedByItem.get(line.itemId) || 0) + Math.max(0, getLineBaseQuantity(line))
         );
     }
 

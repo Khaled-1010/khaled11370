@@ -107,7 +107,12 @@ export function buildCustomerStatement({
 
     for (const invoice of customerInvoices) {
         const itemNames = invoice.items
-            .map(line => `${itemMap.get(line.itemId)?.name || 'صنف'} ×${formatArabicNumber(line.quantity)}`)
+            .map(
+                line =>
+                    `${itemMap.get(line.itemId)?.name || 'صنف'} ×${formatArabicNumber(line.quantity)}${
+                        line.unitName && line.unitFactor && line.unitFactor !== 1 ? ` ${line.unitName}` : ''
+                    }`
+            )
             .join('، ');
         const totalPaidOnInvoice = round2(
             Math.min(
@@ -226,7 +231,12 @@ export function buildSupplierStatement({
 
     for (const invoice of supplierInvoices) {
         const itemNames = invoice.items
-            .map(line => `${itemMap.get(line.itemId)?.name || 'صنف'} ×${formatArabicNumber(line.quantity)}`)
+            .map(
+                line =>
+                    `${itemMap.get(line.itemId)?.name || 'صنف'} ×${formatArabicNumber(line.quantity)}${
+                        line.unitName && line.unitFactor && line.unitFactor !== 1 ? ` ${line.unitName}` : ''
+                    }`
+            )
             .join('، ');
         const totalPaidOnInvoice = round2(
             Math.min(

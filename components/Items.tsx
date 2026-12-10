@@ -1,5 +1,19 @@
 import React, { useMemo, useState } from 'react';
-import type { Item, ItemPriceLevel, PurchaseInvoice, SalesInvoice, Transaction, Warehouse } from '../types.ts';
+import type {
+    Item,
+    ItemPriceLevel,
+    ItemUnit,
+    PurchaseInvoice,
+    SalesInvoice,
+    Transaction,
+    Warehouse,
+} from '../types.ts';
+import {
+    DEFAULT_BASE_UNIT_NAME,
+    formatUnitFactor,
+    normalizeBaseUnitName,
+    normalizeUnitFactor,
+} from '../utils/units.ts';
 import Modal, { ConfirmModal } from './ui/Modal.tsx';
 import ArabicNumberInput from './ui/ArabicNumberInput.tsx';
 import { formatArabicNumber, formatArabicPercent, toArabicDigits } from '../utils/arabicNumbers.ts';
@@ -37,7 +51,35 @@ interface PriceLevelDraft {
     price: string;
 }
 
+interface UnitDraft {
+    key: string;
+    id: string;
+    name: string;
+    factor: string;
+    salePrice: string;
+    purchasePrice: string;
+    minSalePrice: string;
+    maxSalePrice: string;
+    isDefaultSale: boolean;
+    isDefaultPurchase: boolean;
+}
+
 const PRICE_LEVEL_PRESETS = ['جملة', 'تجزئة', 'مميز'];
+const UNIT_NAME_PRESETS = ['كرتونة', 'علبة', 'دستة', 'كيس', 'كيلوجرام', 'لتر', 'متر', 'عبوة'];
+
+function parseOptionalNonNegative(value: string): number | undefined {
+    const trimmed = String(value || '').trim();
+    if (!trimmed) return undefined;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n) || n < 0) return undefined;
+    return Math.round((n + Number.EPSILON) * 1_000_000) / 1_000_000;
+}
+
+function parseRequiredPositive(value: string): number | null {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return Math.round((n + Number.EPSILON) * 1_000_000) / 1_000_000;
+}
 
 const COMMON_CATEGORIES = [
     'إلكترونيات',
@@ -57,10 +99,20 @@ function getItemTotalStock(item: Item, warehouses: Warehouse[], warehouseFilter 
     if (warehouseFilter !== 'all') {
         return Math.max(0, Number(item.stock[warehouseFilter] ?? 0));
     }
-    const warehouseIds = new Set(warehouses.map(w => w.id));
+    const warehouseIds = new Set(warehouses.map((w) => w.id));
     let total = 0;
-    for (const [whId, qty] of Object.entries(item.stock)) {
-        if (warehouseIds.size === 0 || warehouseIds.has(whId)) {
+    const counted = new Set<string>();
+
+    // Count known warehouses (including zero/explicit entries).
+    for (const wh of warehouses) {
+        total += Math.max(0, Number(item.stock?.[wh.id] ?? 0));
+        counted.add(wh.id);
+    }
+    // Include any legacy/orphan stock keys so totals never under-report real balances.
+    for (const [whId, qty] of Object.entries(item.stock || {})) {
+        if (counted.has(whId)) continue;
+        // If there are no warehouses configured, count everything; otherwise still count unknown keys.
+        if (warehouseIds.size === 0 || !warehouseIds.has(whId)) {
             total += Math.max(0, Number(qty) || 0);
         }
     }
@@ -99,6 +151,10 @@ const Items: React.FC<ItemsProps> = ({
     const [purchasePrice, setPurchasePrice] = useState('100');
     const [salePrice, setSalePrice] = useState('150');
     const [priceLevels, setPriceLevels] = useState<PriceLevelDraft[]>([]);
+    const [baseUnitName, setBaseUnitName] = useState(DEFAULT_BASE_UNIT_NAME);
+    const [minSalePrice, setMinSalePrice] = useState('');
+    const [maxSalePrice, setMaxSalePrice] = useState('');
+    const [unitDrafts, setUnitDrafts] = useState<UnitDraft[]>([]);
     const [reorderPoint, setReorderPoint] = useState('5');
     const [stockInputs, setStockInputs] = useState<{ [key: string]: string }>({});
     const [bulkStockValue, setBulkStockValue] = useState('');
@@ -218,6 +274,68 @@ const Items: React.FC<ItemsProps> = ({
         setFormError('');
     };
 
+    const newUnitRow = (unit?: Partial<ItemUnit>): UnitDraft => ({
+        key: `unit_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        id: String(unit?.id || ''),
+        name: String(unit?.name || ''),
+        factor: unit?.factor !== undefined ? formatUnitFactor(Number(unit.factor)) : '',
+        salePrice: unit?.salePrice !== undefined && unit?.salePrice !== null ? String(unit.salePrice) : '',
+        purchasePrice:
+            unit?.purchasePrice !== undefined && unit?.purchasePrice !== null ? String(unit.purchasePrice) : '',
+        minSalePrice:
+            unit?.minSalePrice !== undefined && unit?.minSalePrice !== null ? String(unit.minSalePrice) : '',
+        maxSalePrice:
+            unit?.maxSalePrice !== undefined && unit?.maxSalePrice !== null ? String(unit.maxSalePrice) : '',
+        isDefaultSale: Boolean(unit?.isDefaultSale),
+        isDefaultPurchase: Boolean(unit?.isDefaultPurchase),
+    });
+
+    const resetUnits = () => {
+        setBaseUnitName(DEFAULT_BASE_UNIT_NAME);
+        setMinSalePrice('');
+        setMaxSalePrice('');
+        setUnitDrafts([]);
+    };
+
+    const loadUnitsFromItem = (item: Item) => {
+        setBaseUnitName(normalizeBaseUnitName(item.baseUnitName));
+        setMinSalePrice(
+            item.minSalePrice !== undefined && item.minSalePrice !== null ? String(item.minSalePrice) : ''
+        );
+        setMaxSalePrice(
+            item.maxSalePrice !== undefined && item.maxSalePrice !== null ? String(item.maxSalePrice) : ''
+        );
+        setUnitDrafts((item.units || []).map(unit => newUnitRow(unit)));
+    };
+
+    const addUnitRow = (presetName = '') => {
+        setUnitDrafts(prev => [
+            ...prev,
+            newUnitRow({ name: presetName, isDefaultSale: prev.length === 0, isDefaultPurchase: prev.length === 0 }),
+        ]);
+        setFormError('');
+    };
+
+    const updateUnitRow = (key: string, field: keyof UnitDraft, value: string | boolean) => {
+        setUnitDrafts(prev => prev.map(row => (row.key === key ? { ...row, [field]: value } : row)));
+        setFormError('');
+    };
+
+    const removeUnitRow = (key: string) => {
+        setUnitDrafts(prev => prev.filter(row => row.key !== key));
+        setFormError('');
+    };
+
+    const setDefaultUnit = (key: string, field: 'isDefaultSale' | 'isDefaultPurchase') => {
+        setUnitDrafts(prev =>
+            prev.map(row => ({
+                ...row,
+                [field]: row.key === key ? !row[field] : false,
+            }))
+        );
+        setFormError('');
+    };
+
     const resetAddForm = (preserveCategory?: string, extraSkus: string[] = []) => {
         const defaultCat = preserveCategory || 'إلكترونيات';
         setEditingItem(null);
@@ -229,6 +347,7 @@ const Items: React.FC<ItemsProps> = ({
         setPurchasePrice('100');
         setSalePrice('150');
         setPriceLevels([]);
+        resetUnits();
         setReorderPoint('5');
         const initialStockMap: { [key: string]: string } = {};
         warehouses.forEach(w => {
@@ -246,6 +365,20 @@ const Items: React.FC<ItemsProps> = ({
         setIsFormModalOpen(true);
     };
 
+    const buildStockInputs = (sourceStock?: { [warehouseId: string]: number }) => {
+        const normalizedStock: { [key: string]: string } = {};
+        warehouses.forEach((w) => {
+            normalizedStock[w.id] = String(Math.max(0, Math.floor(Number(sourceStock?.[w.id] ?? 0))));
+        });
+        // Preserve any legacy stock key that is not in the current warehouses list.
+        for (const [whId, qty] of Object.entries(sourceStock || {})) {
+            if (!(whId in normalizedStock)) {
+                normalizedStock[whId] = String(Math.max(0, Math.floor(Number(qty) || 0)));
+            }
+        }
+        return normalizedStock;
+    };
+
     const handleOpenEdit = (item: Item) => {
         setEditingItem(item);
         setName(item.name);
@@ -256,13 +389,10 @@ const Items: React.FC<ItemsProps> = ({
         setPurchasePrice(String(item.purchasePrice));
         setSalePrice(String(item.salePrice));
         loadPriceLevelsFromItem(item);
+        loadUnitsFromItem(item);
         setReorderPoint(String(item.reorderPoint));
         // Ensure ALL existing warehouses are represented in stock map
-        const normalizedStock: { [key: string]: string } = {};
-        warehouses.forEach(w => {
-            normalizedStock[w.id] = String(Math.max(0, Number(item.stock[w.id] ?? 0)));
-        });
-        setStockInputs(normalizedStock);
+        setStockInputs(buildStockInputs(item.stock));
         setBulkStockValue('');
         setCloneTemplateId('');
         setFormError('');
@@ -281,7 +411,7 @@ const Items: React.FC<ItemsProps> = ({
     const handleCloneFromItem = (sourceId: string) => {
         setCloneTemplateId(sourceId);
         if (!sourceId) return;
-        const source = items.find(i => i.id === sourceId);
+        const source = items.find((i) => i.id === sourceId);
         if (!source) return;
         setName(`${source.name} - نسخة`);
         setDescription(source.description);
@@ -291,7 +421,10 @@ const Items: React.FC<ItemsProps> = ({
         setPurchasePrice(String(source.purchasePrice));
         setSalePrice(String(source.salePrice));
         loadPriceLevelsFromItem(source);
+        loadUnitsFromItem(source);
         setReorderPoint(String(source.reorderPoint));
+        // Keep opening balances at zero for the cloned variant; balances should come from real receipts/movements.
+        setStockInputs(buildStockInputs(undefined));
         setFormError('');
     };
 
@@ -411,10 +544,127 @@ const Items: React.FC<ItemsProps> = ({
             return;
         }
 
+        // --- Units, conversion factors and price limits validation ---
+        const trimmedBaseUnit = normalizeBaseUnitName(baseUnitName);
+        const parsedMinSale = parseOptionalNonNegative(minSalePrice);
+        const parsedMaxSale = parseOptionalNonNegative(maxSalePrice);
+        if (String(minSalePrice).trim() && parsedMinSale === undefined) {
+            setFormError('الحد الأدنى لسعر البيع غير صالح.');
+            return;
+        }
+        if (String(maxSalePrice).trim() && parsedMaxSale === undefined) {
+            setFormError('الحد الأقصى لسعر البيع غير صالح.');
+            return;
+        }
+        if (parsedMinSale !== undefined && parsedMaxSale !== undefined && parsedMaxSale < parsedMinSale) {
+            setFormError('الحد الأقصى لسعر البيع يجب أن يكون أكبر من أو يساوي الحد الأدنى.');
+            return;
+        }
+
+        const existingUnitsByName = new Map<string, ItemUnit>(
+            (editingItem?.units || []).map(unit => [String(unit.name || '').trim().toLowerCase(), unit])
+        );
+        const seenUnitNames = new Set<string>([trimmedBaseUnit.toLowerCase()]);
+        const sanitizedUnits: ItemUnit[] = [];
+        let defaultSaleCount = 0;
+        let defaultPurchaseCount = 0;
+
+        for (const row of unitDrafts) {
+            const unitName = row.name.trim();
+            const hasAnyValue =
+                unitName !== '' ||
+                row.factor.trim() !== '' ||
+                row.salePrice.trim() !== '' ||
+                row.purchasePrice.trim() !== '' ||
+                row.minSalePrice.trim() !== '' ||
+                row.maxSalePrice.trim() !== '';
+            if (!hasAnyValue) continue;
+            if (!unitName) {
+                setFormError('يرجى إدخال اسم لكل وحدة قياس أو حذف الصف الفارغ.');
+                return;
+            }
+            const nameKey = unitName.toLowerCase();
+            if (seenUnitNames.has(nameKey)) {
+                setFormError(`اسم الوحدة "${unitName}" مكرر أو يطابق الوحدة الأساسية.`);
+                return;
+            }
+            seenUnitNames.add(nameKey);
+            const factor = parseRequiredPositive(row.factor);
+            if (factor === null || factor <= 0) {
+                setFormError(`معامل التحويل للوحدة "${unitName}" يجب أن يكون رقماً أكبر من صفر.`);
+                return;
+            }
+            if (factor === 1) {
+                setFormError(`معامل التحويل للوحدة "${unitName}" يجب أن يختلف عن 1 لأنها وحدة فرعية.`);
+                return;
+            }
+
+            const unitSale = parseOptionalNonNegative(row.salePrice);
+            const unitMin = parseOptionalNonNegative(row.minSalePrice);
+            const unitMax = parseOptionalNonNegative(row.maxSalePrice);
+            if (String(row.salePrice).trim() && unitSale === undefined) {
+                setFormError(`سعر بيع الوحدة "${unitName}" غير صالح.`);
+                return;
+            }
+            if (String(row.minSalePrice).trim() && unitMin === undefined) {
+                setFormError(`الحد الأدنى لسعر الوحدة "${unitName}" غير صالح.`);
+                return;
+            }
+            if (String(row.maxSalePrice).trim() && unitMax === undefined) {
+                setFormError(`الحد الأقصى لسعر الوحدة "${unitName}" غير صالح.`);
+                return;
+            }
+            if (unitMin !== undefined && unitMax !== undefined && unitMax < unitMin) {
+                setFormError(`الحد الأقصى لسعر الوحدة "${unitName}" أقل من الحد الأدنى.`);
+                return;
+            }
+            if (
+                unitSale !== undefined &&
+                unitSale > 0 &&
+                ((unitMin !== undefined && unitSale < unitMin) || (unitMax !== undefined && unitSale > unitMax))
+            ) {
+                setFormError(`سعر بيع الوحدة "${unitName}" خارج الحدود السعرية المحددة لها.`);
+                return;
+            }
+            const unitPurchase = canViewCosts
+                ? parseOptionalNonNegative(row.purchasePrice)
+                : existingUnitsByName.get(nameKey)?.purchasePrice;
+            if (canViewCosts && String(row.purchasePrice).trim() && unitPurchase === undefined) {
+                setFormError(`سعر شراء الوحدة "${unitName}" غير صالح.`);
+                return;
+            }
+            if (row.isDefaultSale) defaultSaleCount += 1;
+            if (row.isDefaultPurchase) defaultPurchaseCount += 1;
+            sanitizedUnits.push({
+                id:
+                    String(row.id || '').trim() ||
+                    existingUnitsByName.get(nameKey)?.id ||
+                    `unit_${Date.now()}_${sanitizedUnits.length}_${Math.random().toString(36).slice(2, 6)}`,
+                name: unitName,
+                factor,
+                ...(unitSale !== undefined ? { salePrice: unitSale } : {}),
+                ...(unitPurchase !== undefined ? { purchasePrice: unitPurchase } : {}),
+                ...(unitMin !== undefined ? { minSalePrice: unitMin } : {}),
+                ...(unitMax !== undefined ? { maxSalePrice: unitMax } : {}),
+                ...(row.isDefaultSale ? { isDefaultSale: true } : {}),
+                ...(row.isDefaultPurchase ? { isDefaultPurchase: true } : {}),
+            });
+        }
+
+        if (defaultSaleCount > 1 || defaultPurchaseCount > 1) {
+            setFormError('يمكن تحديد وحدة افتراضية واحدة فقط للبيع وواحدة فقط للشراء.');
+            return;
+        }
+
         const sanitizedStock: { [key: string]: number } = {};
-        warehouses.forEach(w => {
+        warehouses.forEach((w) => {
             sanitizedStock[w.id] = Math.max(0, Math.floor(Number(stockInputs[w.id]) || 0));
         });
+        // Preserve orphan/legacy warehouse balances that are not in the active warehouse list.
+        for (const [whId, qty] of Object.entries(stockInputs)) {
+            if (whId in sanitizedStock) continue;
+            sanitizedStock[whId] = Math.max(0, Math.floor(Number(qty) || 0));
+        }
 
         if (editingItem) {
             setItems(prev =>
@@ -429,6 +679,10 @@ const Items: React.FC<ItemsProps> = ({
                               purchasePrice: parsedPurchase,
                               salePrice: parsedSale,
                               priceLevels: sanitizedLevels,
+                              baseUnitName: trimmedBaseUnit,
+                              minSalePrice: parsedMinSale,
+                              maxSalePrice: parsedMaxSale,
+                              units: sanitizedUnits,
                               reorderPoint: parsedReorder,
                               stock: sanitizedStock,
                           }
@@ -447,6 +701,10 @@ const Items: React.FC<ItemsProps> = ({
                 purchasePrice: parsedPurchase,
                 salePrice: parsedSale,
                 priceLevels: sanitizedLevels,
+                baseUnitName: trimmedBaseUnit,
+                minSalePrice: parsedMinSale,
+                maxSalePrice: parsedMaxSale,
+                units: sanitizedUnits,
                 reorderPoint: parsedReorder,
                 stock: sanitizedStock,
             };
@@ -475,7 +733,9 @@ const Items: React.FC<ItemsProps> = ({
                 item.name.toLowerCase().includes(q) ||
                 item.sku.toLowerCase().includes(q) ||
                 item.description.toLowerCase().includes(q) ||
-                item.category.toLowerCase().includes(q);
+                item.category.toLowerCase().includes(q) ||
+                normalizeBaseUnitName(item.baseUnitName).toLowerCase().includes(q) ||
+                (item.units || []).some(unit => String(unit.name || '').toLowerCase().includes(q));
             if (!matchesSearch) return false;
 
             if (selectedCategory !== 'all' && item.category !== selectedCategory) return false;
@@ -507,6 +767,21 @@ const Items: React.FC<ItemsProps> = ({
             }
         });
     }, [items, warehouses, searchTerm, selectedCategory, selectedWarehouse, stockStatusFilter, sortBy]);
+
+    const filteredTotals = useMemo(() => {
+        let totalQty = 0;
+        let totalCost = 0;
+        let totalSale = 0;
+        let lowOrOut = 0;
+        for (const item of filteredAndSortedItems) {
+            const qty = getItemTotalStock(item, warehouses, selectedWarehouse);
+            totalQty += qty;
+            totalCost += qty * item.purchasePrice;
+            totalSale += qty * item.salePrice;
+            if (qty <= item.reorderPoint) lowOrOut += 1;
+        }
+        return { totalQty, totalCost, totalSale, lowOrOut };
+    }, [filteredAndSortedItems, warehouses, selectedWarehouse]);
 
     const handleResetFilters = () => {
         setSearchTerm('');
@@ -941,6 +1216,23 @@ const Items: React.FC<ItemsProps> = ({
 
             {/* Items Data Grid */}
             <div className="bg-gray-800/90 rounded-xl border border-gray-700/70 overflow-hidden">
+                <div className="px-4 py-3 border-b border-gray-700/70 bg-gray-900/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                    <div className="text-gray-300">
+                        عرض <span className="font-mono tabular-nums font-semibold text-white">{formatNum(filteredAndSortedItems.length)}</span>{' '}
+                        من <span className="font-mono tabular-nums text-gray-200">{formatNum(items.length)}</span> صنف
+                        {hasActiveFilters && <span className="text-indigo-300 mr-1">(بعد التصفية)</span>}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-gray-400">
+                        <span>الرصيد المعروض: <span className="font-mono tabular-nums text-gray-200">{formatNum(filteredTotals.totalQty)}</span></span>
+                        {canViewCosts && (
+                            <span>قيمة التكلفة: <span className="font-mono tabular-nums text-emerald-300">{formatNum(filteredTotals.totalCost, 2)} {currencySymbol}</span></span>
+                        )}
+                        <span>قيمة البيع: <span className="font-mono tabular-nums text-indigo-300">{formatNum(filteredTotals.totalSale, 2)} {currencySymbol}</span></span>
+                        {filteredTotals.lowOrOut > 0 && (
+                            <span className="text-amber-400">نواقص/حد طلب: <span className="font-mono tabular-nums">{formatNum(filteredTotals.lowOrOut)}</span></span>
+                        )}
+                    </div>
+                </div>
                 <div className="overflow-x-auto">
                     <table className="w-full text-right text-sm">
                         <thead className="border-b border-gray-700 text-gray-400 text-xs bg-gray-900/60">
@@ -993,11 +1285,22 @@ const Items: React.FC<ItemsProps> = ({
                                         {canViewCosts && (
                                             <td className="py-3.5 px-4 font-mono tabular-nums text-left text-gray-300 whitespace-nowrap">
                                                 {formatNum(item.purchasePrice, 2)} {currencySymbol}
+                                                <span className="block text-[10px] font-normal text-gray-500">
+                                                    / {normalizeBaseUnitName(item.baseUnitName)}
+                                                </span>
                                             </td>
                                         )}
 
                                         <td className="py-3.5 px-4 font-mono tabular-nums text-left text-emerald-400 font-semibold whitespace-nowrap">
                                             {formatNum(item.salePrice, 2)} {currencySymbol}
+                                            <span className="block text-[10px] font-normal text-gray-500">
+                                                / {normalizeBaseUnitName(item.baseUnitName)}
+                                                {(item.units || []).length > 0 && (
+                                                    <span className="text-indigo-400">
+                                                        {' '}· {formatNum((item.units || []).length)} وحدة إضافية
+                                                    </span>
+                                                )}
+                                            </span>
                                         </td>
 
                                         {canViewCosts && (
@@ -1022,6 +1325,9 @@ const Items: React.FC<ItemsProps> = ({
                                                 }`}
                                             >
                                                 {formatNum(displayStock)}
+                                                <span className="text-[10px] font-normal text-gray-500 mr-1">
+                                                    {normalizeBaseUnitName(item.baseUnitName)}
+                                                </span>
                                             </span>
                                             <span
                                                 className={`block text-[11px] font-medium ${
@@ -1335,6 +1641,270 @@ const Items: React.FC<ItemsProps> = ({
                                     className="w-full bg-gray-700 text-white px-3 py-2 rounded-lg border border-gray-600 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                                 />
                             </div>
+                        </div>
+
+                        {/* الوحدات الفرعية ومعاملات التحويل والحدود السعرية */}
+                        <div className="rounded-xl bg-gray-900/50 border border-gray-700/80 p-3.5 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                    <p className="text-xs font-semibold text-gray-200">الوحدات ومعاملات التحويل والحدود السعرية</p>
+                                    <p className="text-[11px] text-gray-500 mt-0.5">
+                                        مثال: كرتونة بمعامل ١٢ = ١٢ × (قطعة). تُحفظ الأرصدة والحركات دائماً بالوحدة الأساسية.
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => addUnitRow()}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-gray-800 hover:bg-gray-700 text-indigo-300 border border-gray-700 rounded-md transition-colors whitespace-nowrap shrink-0"
+                                >
+                                    <PlusIcon className="w-3.5 h-3.5" />
+                                    إضافة وحدة
+                                </button>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                <div>
+                                    <label className="block text-[11px] font-medium text-gray-300 mb-1">
+                                        الوحدة الأساسية
+                                    </label>
+                                    <input
+                                        type="text"
+                                        value={baseUnitName}
+                                        onChange={e => {
+                                            setBaseUnitName(e.target.value);
+                                            setFormError('');
+                                        }}
+                                        placeholder="قطعة"
+                                        className="w-full bg-gray-800 text-white px-2.5 py-1.5 rounded-md border border-gray-700 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                                    />
+                                    <p className="text-[10px] text-gray-500 mt-1">
+                                        المرجع الذي تُحوّل إليه كل الوحدات.
+                                    </p>
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-medium text-gray-300 mb-1">
+                                        حد أدنى لسعر بيع الوحدة الأساسية ({currencySymbol})
+                                    </label>
+                                    <ArabicNumberInput
+                                        min={0}
+                                        step={0.01}
+                                        allowEmpty
+                                        value={minSalePrice}
+                                        onTextChange={val => {
+                                            setMinSalePrice(val);
+                                            setFormError('');
+                                        }}
+                                        placeholder="بدون حد"
+                                        className="w-full bg-gray-800 text-white px-2.5 py-1.5 rounded-md border border-gray-700 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-medium text-gray-300 mb-1">
+                                        حد أقصى لسعر بيع الوحدة الأساسية ({currencySymbol})
+                                    </label>
+                                    <ArabicNumberInput
+                                        min={0}
+                                        step={0.01}
+                                        allowEmpty
+                                        value={maxSalePrice}
+                                        onTextChange={val => {
+                                            setMaxSalePrice(val);
+                                            setFormError('');
+                                        }}
+                                        placeholder="بدون حد"
+                                        className="w-full bg-gray-800 text-white px-2.5 py-1.5 rounded-md border border-gray-700 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                                    />
+                                </div>
+                            </div>
+
+                            {unitDrafts.length === 0 ? (
+                                <div className="rounded-lg border border-dashed border-gray-700 bg-gray-950/30 px-3 py-3 text-[11px] text-gray-400">
+                                    لا توجد وحدات فرعية بعد. أضف وحدة مثل «كرتونة» وحدد معاملها (١٢) لتسعيرها وبيعها
+                                    كوحدة مستقلة مع خصم الكمية الصحيحة من المخزون.
+                                </div>
+                            ) : (
+                                <div className="space-y-2.5">
+                                    {unitDrafts.map(row => {
+                                        const factorNum = parseRequiredPositive(row.factor);
+                                        const saleNum = parseOptionalNonNegative(row.salePrice);
+                                        const baseEquivalentSale =
+                                            factorNum && saleNum !== undefined && factorNum > 0
+                                                ? saleNum / factorNum
+                                                : undefined;
+                                        return (
+                                            <div
+                                                key={row.key}
+                                                className="rounded-lg border border-gray-700/80 bg-gray-950/40 p-2.5 space-y-2"
+                                            >
+                                                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                                                    <div className="sm:col-span-3">
+                                                        <label className="block text-[10px] text-gray-400 mb-0.5">
+                                                            اسم الوحدة
+                                                        </label>
+                                                        <input
+                                                            type="text"
+                                                            list="item-unit-name-suggestions"
+                                                            value={row.name}
+                                                            onChange={e =>
+                                                                updateUnitRow(row.key, 'name', e.target.value)
+                                                            }
+                                                            placeholder="كرتونة"
+                                                            className="w-full bg-gray-800 text-white px-2.5 py-1.5 rounded-md border border-gray-700 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                                                        />
+                                                    </div>
+                                                    <div className="sm:col-span-2">
+                                                        <label className="block text-[10px] text-gray-400 mb-0.5">
+                                                            المعامل = كم {normalizeBaseUnitName(baseUnitName)}؟
+                                                        </label>
+                                                        <ArabicNumberInput
+                                                            min={0.000001}
+                                                            step={1}
+                                                            value={row.factor}
+                                                            onTextChange={val =>
+                                                                updateUnitRow(row.key, 'factor', val)
+                                                            }
+                                                            placeholder="12"
+                                                            className="w-full bg-gray-800 text-white px-2.5 py-1.5 rounded-md border border-gray-700 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                                                        />
+                                                    </div>
+                                                    <div className="sm:col-span-2">
+                                                        <label className="block text-[10px] text-gray-400 mb-0.5">
+                                                            سعر البيع ({currencySymbol})
+                                                        </label>
+                                                        <ArabicNumberInput
+                                                            min={0}
+                                                            step={0.01}
+                                                            allowEmpty
+                                                            value={row.salePrice}
+                                                            onTextChange={val =>
+                                                                updateUnitRow(row.key, 'salePrice', val)
+                                                            }
+                                                            placeholder="تلقائي"
+                                                            className="w-full bg-gray-800 text-white px-2.5 py-1.5 rounded-md border border-gray-700 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                                                        />
+                                                    </div>
+                                                    {canViewCosts && (
+                                                        <div className="sm:col-span-2">
+                                                            <label className="block text-[10px] text-gray-400 mb-0.5">
+                                                                سعر الشراء ({currencySymbol})
+                                                            </label>
+                                                            <ArabicNumberInput
+                                                                min={0}
+                                                                step={0.01}
+                                                                allowEmpty
+                                                                value={row.purchasePrice}
+                                                                onTextChange={val =>
+                                                                    updateUnitRow(row.key, 'purchasePrice', val)
+                                                                }
+                                                                placeholder="تلقائي"
+                                                                className="w-full bg-gray-800 text-white px-2.5 py-1.5 rounded-md border border-gray-700 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                                                            />
+                                                        </div>
+                                                    )}
+                                                    <div className="sm:col-span-2">
+                                                        <label className="block text-[10px] text-gray-400 mb-0.5">
+                                                            حد أدنى للبيع
+                                                        </label>
+                                                        <ArabicNumberInput
+                                                            min={0}
+                                                            step={0.01}
+                                                            allowEmpty
+                                                            value={row.minSalePrice}
+                                                            onTextChange={val =>
+                                                                updateUnitRow(row.key, 'minSalePrice', val)
+                                                            }
+                                                            placeholder="بدون"
+                                                            className="w-full bg-gray-800 text-white px-2.5 py-1.5 rounded-md border border-gray-700 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                                                        />
+                                                    </div>
+                                                    <div className={canViewCosts ? 'sm:col-span-1' : 'sm:col-span-3'}>
+                                                        <label className="block text-[10px] text-gray-400 mb-0.5">
+                                                            حد أقصى
+                                                        </label>
+                                                        <ArabicNumberInput
+                                                            min={0}
+                                                            step={0.01}
+                                                            allowEmpty
+                                                            value={row.maxSalePrice}
+                                                            onTextChange={val =>
+                                                                updateUnitRow(row.key, 'maxSalePrice', val)
+                                                            }
+                                                            placeholder="بدون"
+                                                            className="w-full bg-gray-800 text-white px-2.5 py-1.5 rounded-md border border-gray-700 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                                                        />
+                                                    </div>
+                                                </div>
+
+                                                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                                                    <div className="flex flex-wrap items-center gap-3 text-gray-400">
+                                                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                                            <input
+                                                                type="checkbox"
+                                                                checked={row.isDefaultSale}
+                                                                onChange={() =>
+                                                                    setDefaultUnit(row.key, 'isDefaultSale')
+                                                                }
+                                                                className="accent-indigo-500"
+                                                            />
+                                                            افتراضية للبيع
+                                                        </label>
+                                                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                                            <input
+                                                                type="checkbox"
+                                                                checked={row.isDefaultPurchase}
+                                                                onChange={() =>
+                                                                    setDefaultUnit(row.key, 'isDefaultPurchase')
+                                                                }
+                                                                className="accent-indigo-500"
+                                                            />
+                                                            افتراضية للشراء
+                                                        </label>
+                                                        {factorNum !== null && (
+                                                            <span className="text-indigo-300 font-medium">
+                                                                1 {row.name.trim() || 'وحدة'} = {formatNum(factorNum)}{' '}
+                                                                {normalizeBaseUnitName(baseUnitName)}
+                                                            </span>
+                                                        )}
+                                                        {baseEquivalentSale !== undefined && (
+                                                            <span className="text-gray-500 font-mono tabular-nums">
+                                                                مكافئ الأساس: {formatNum(baseEquivalentSale, 2)}{' '}
+                                                                {currencySymbol}
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => removeUnitRow(row.key)}
+                                                        className="p-1.5 rounded-md text-gray-400 hover:text-red-400 hover:bg-gray-800 transition-colors"
+                                                        title="حذف الوحدة"
+                                                    >
+                                                        <TrashIcon className="w-3.5 h-3.5" />
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[11px] text-gray-500">وحدات شائعة:</span>
+                                {UNIT_NAME_PRESETS.map(preset => (
+                                    <button
+                                        key={preset}
+                                        type="button"
+                                        onClick={() => addUnitRow(preset)}
+                                        className="px-2 py-0.5 text-[11px] text-gray-300 hover:text-white bg-gray-800 hover:bg-gray-700 rounded border border-gray-700/80 transition-colors whitespace-nowrap shrink-0"
+                                    >
+                                        + {preset}
+                                    </button>
+                                ))}
+                            </div>
+                            <datalist id="item-unit-name-suggestions">
+                                {UNIT_NAME_PRESETS.map(name => (
+                                    <option key={name} value={name} />
+                                ))}
+                            </datalist>
                         </div>
 
                         {/* مستويات التسعير المعدة مسبقاً للصنف */}
@@ -1659,6 +2229,61 @@ const Items: React.FC<ItemsProps> = ({
                                 <p className="text-sm text-gray-300 leading-relaxed">{viewingItem.description}</p>
                             )}
 
+                            <div className="rounded-xl bg-gray-900/50 border border-gray-700/70 p-4 space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <h4 className="text-sm font-semibold text-white">الوحدات والتحويل</h4>
+                                    <span className="text-[11px] text-gray-400">
+                                        الوحدة الأساسية:{' '}
+                                        <strong className="text-indigo-300">
+                                            {normalizeBaseUnitName(viewingItem.baseUnitName)}
+                                        </strong>
+                                    </span>
+                                </div>
+                                <div className="flex flex-wrap gap-2">
+                                    <span className="px-2.5 py-1 rounded-lg bg-indigo-950/50 border border-indigo-500/30 text-[11px] text-indigo-200">
+                                        1 {normalizeBaseUnitName(viewingItem.baseUnitName)} (أساسية)
+                                    </span>
+                                    {(viewingItem.units || []).map(unit => (
+                                        <span
+                                            key={unit.id || unit.name}
+                                            className="px-2.5 py-1 rounded-lg bg-gray-800/80 border border-gray-700 text-[11px] text-gray-200"
+                                        >
+                                            1 {unit.name} = {formatNum(normalizeUnitFactor(unit.factor))}{' '}
+                                            {normalizeBaseUnitName(viewingItem.baseUnitName)}
+                                            {unit.salePrice !== undefined && (
+                                                <span className="text-emerald-300 font-mono tabular-nums mr-1.5">
+                                                    · {formatNum(unit.salePrice, 2)} {currencySymbol}
+                                                </span>
+                                            )}
+                                            {unit.isDefaultSale && (
+                                                <span className="text-[10px] text-indigo-300 mr-1.5">· افتراضية للبيع</span>
+                                            )}
+                                            {unit.isDefaultPurchase && (
+                                                <span className="text-[10px] text-amber-300 mr-1.5">· افتراضية للشراء</span>
+                                            )}
+                                        </span>
+                                    ))}
+                                    {(viewingItem.units || []).length === 0 && (
+                                        <span className="text-[11px] text-gray-500">
+                                            لا توجد وحدات فرعية؛ البيع والشراء بالوحدة الأساسية فقط.
+                                        </span>
+                                    )}
+                                </div>
+                                {(viewingItem.minSalePrice !== undefined || viewingItem.maxSalePrice !== undefined) && (
+                                    <p className="text-[11px] text-amber-300">
+                                        حدود سعر بيع الوحدة الأساسية:{' '}
+                                        {viewingItem.minSalePrice !== undefined
+                                            ? `من ${formatNum(viewingItem.minSalePrice, 2)}`
+                                            : 'بدون حد أدنى'}{' '}
+                                        إلى{' '}
+                                        {viewingItem.maxSalePrice !== undefined
+                                            ? `${formatNum(viewingItem.maxSalePrice, 2)}`
+                                            : 'بدون حد أقصى'}{' '}
+                                        {currencySymbol}
+                                    </p>
+                                )}
+                            </div>
+
                             {/* Pricing & Valuation Strip */}
                             <div className={`grid grid-cols-2 ${canViewCosts ? 'sm:grid-cols-4' : 'sm:grid-cols-2'} gap-3 bg-gray-900/50 p-4 rounded-xl border border-gray-700/70`}>
                                 {canViewCosts && (
@@ -1753,6 +2378,25 @@ const Items: React.FC<ItemsProps> = ({
                                                     </tr>
                                                 );
                                             })}
+                                            {Object.entries(viewingItem.stock || {})
+                                                .filter(([whId]) => !warehouses.some((w) => w.id === whId))
+                                                .map(([whId, rawQty]) => {
+                                                    const qty = Math.max(0, Number(rawQty ?? 0));
+                                                    return (
+                                                        <tr key={`orphan_${whId}`} className="bg-amber-950/20">
+                                                            <td className="py-2.5 px-4 font-medium text-amber-300">مستودع غير مرتبط ({whId})</td>
+                                                            <td className="py-2.5 px-4 text-xs text-amber-400/80">رصيد قديم خارج قائمة المستودعات الحالية</td>
+                                                            <td className="py-2.5 px-4 text-center font-mono tabular-nums font-semibold text-amber-300">
+                                                                {formatNum(qty)}
+                                                            </td>
+                                                            {canViewCosts && (
+                                                                <td className="py-2.5 px-4 text-left font-mono tabular-nums text-amber-200/90">
+                                                                    {formatNum(qty * viewingItem.purchasePrice, 2)} {currencySymbol}
+                                                                </td>
+                                                            )}
+                                                        </tr>
+                                                    );
+                                                })}
                                         </tbody>
                                     </table>
                                 </div>
@@ -1842,9 +2486,7 @@ const Items: React.FC<ItemsProps> = ({
                 }
                 details={
                     deletingItem
-                        ? `الرصيد الحالي للصنف عبر جميع المستودعات: ${formatNum(
-                              getItemTotalStock(deletingItem, warehouses, 'all')
-                          )} وحدة. لن يؤثر الحذف على الفواتير المؤرشفة مسبقاً.`
+                        ? `الرصيد الحالي للصنف عبر جميع المستودعات: ${formatNum(getItemTotalStock(deletingItem, warehouses, 'all'))} وحدة. لن يتم الحذف إلا إذا كان الرصيد صفراً ولا توجد حركات/فواتير مرتبطة.`
                         : undefined
                 }
                 confirmLabel="حذف الصنف"

@@ -40,6 +40,7 @@ import {
 } from '../utils/reorderAlerts.ts';
 import { getAllowedWarehousesForUser } from '../utils/rbac.ts';
 import { collectPricingLevelNames } from '../utils/pricing.ts';
+import { getLineBaseQuantity } from '../utils/units.ts';
 import InvoiceBuilderModal, { type EditableInvoiceRecord } from './InvoiceBuilderModal.tsx';
 import InvoicePreviewModal, { type UnifiedInvoiceRecord } from './InvoicePreviewModal.tsx';
 import PrintPreviewModal from './ui/PrintPreviewModal.tsx';
@@ -407,13 +408,14 @@ const Sales: React.FC<SalesProps> = ({
                     estimatedCost: 0,
                     invoiceIds: new Set<string>(),
                 };
-                const qty = Number(line.quantity) || 0;
+                const baseQty = getLineBaseQuantity(line);
+                const enteredQty = Number(line.quantity) || 0;
                 const pct = Math.min(100, Math.max(0, Number(line.discountPercent) || 0));
-                const lineGross = round2(qty * (Number(line.unitPrice) || 0));
+                const lineGross = round2(enteredQty * (Number(line.unitPrice) || 0));
                 const lineDisc = line.discountAmount !== undefined ? Number(line.discountAmount) : round2(lineGross * (pct / 100));
                 const revenue = round2(Math.max(0, lineGross - lineDisc));
-                const cost = round2(qty * (itm?.purchasePrice || 0));
-                prev.qtySold += qty;
+                const cost = round2(baseQty * (itm?.purchasePrice || 0));
+                prev.qtySold += baseQty;
                 prev.grossSales = round2(prev.grossSales + revenue);
                 prev.estimatedCost = round2(prev.estimatedCost + cost);
                 prev.invoiceIds.add(inv.id);
@@ -462,7 +464,10 @@ const Sales: React.FC<SalesProps> = ({
         for (const inv of scopedSalesInvoices) {
             totalSales += inv.total;
             totalCollectedOnInvoices += inv.paidAmount ?? (inv.status === 'مدفوعة' ? inv.total : 0);
-            const lineCost = inv.items.reduce((s, l) => s + (itemMap.get(l.itemId)?.purchasePrice || 0) * l.quantity, 0);
+            const lineCost = inv.items.reduce(
+                (s, l) => s + (itemMap.get(l.itemId)?.purchasePrice || 0) * getLineBaseQuantity(l),
+                0
+            );
             const preTaxRev =
                 inv.subtotal !== undefined
                     ? inv.subtotal - (inv.discount ?? 0)
@@ -554,7 +559,12 @@ const Sales: React.FC<SalesProps> = ({
 
         for (const inv of cusInvoices) {
             const itemNames = inv.items
-                .map(l => `${itemMap.get(l.itemId)?.name || 'صنف'} ×${formatArabicNumber(l.quantity)}`)
+                .map(
+                    l =>
+                        `${itemMap.get(l.itemId)?.name || 'صنف'} ×${formatArabicNumber(l.quantity)}${
+                            l.unitName && l.unitFactor && l.unitFactor !== 1 ? ` ${l.unitName}` : ''
+                        }`
+                )
                 .join('، ');
             rawEvents.push({
                 id: `inv_${inv.id}`,
@@ -1041,7 +1051,7 @@ const Sales: React.FC<SalesProps> = ({
         const whId = inv.warehouseId || settings?.defaultWarehouseId || warehouses[0]?.id || '';
         const qtyByItem: Record<string, number> = {};
         for (const line of inv.items) {
-            qtyByItem[line.itemId] = (qtyByItem[line.itemId] || 0) + line.quantity;
+            qtyByItem[line.itemId] = (qtyByItem[line.itemId] || 0) + getLineBaseQuantity(line);
         }
 
         if (whId && Object.keys(qtyByItem).length > 0) {
@@ -1183,7 +1193,7 @@ const Sales: React.FC<SalesProps> = ({
             ];
         });
 
-        let sumQty = 0;
+        let sumBaseQty = 0;
         let sumDiscount = 0;
         let sumLineNet = 0;
         const lineRows = filteredInvoices.flatMap(inv => {
@@ -1191,6 +1201,7 @@ const Sales: React.FC<SalesProps> = ({
             return inv.items.map(line => {
                 const itm = itemMap.get(line.itemId);
                 const qty = Number(line.quantity) || 0;
+                const baseQty = getLineBaseQuantity(line);
                 const unitPrice = round2(Number(line.unitPrice) || 0);
                 const gross = round2(qty * unitPrice);
                 const disc =
@@ -1198,7 +1209,7 @@ const Sales: React.FC<SalesProps> = ({
                         ? round2(Number(line.discountAmount) || 0)
                         : round2(gross * (Math.min(100, Math.max(0, Number(line.discountPercent) || 0)) / 100));
                 const net = round2(Math.max(0, gross - disc));
-                sumQty += qty;
+                sumBaseQty += baseQty;
                 sumDiscount = round2(sumDiscount + disc);
                 sumLineNet = round2(sumLineNet + net);
                 return [
@@ -1207,6 +1218,8 @@ const Sales: React.FC<SalesProps> = ({
                     cusName,
                     itm?.name || 'صنف غير معروف',
                     qty,
+                    line.unitName || itm?.baseUnitName || 'قطعة',
+                    baseQty,
                     unitPrice,
                     disc,
                     net,
@@ -1246,12 +1259,14 @@ const Sales: React.FC<SalesProps> = ({
                         'العميل',
                         'الصنف',
                         'الكمية',
+                        'الوحدة',
+                        'الكمية بالوحدة الأساسية',
                         `سعر الوحدة (${currencySymbol})`,
                         `الخصم (${currencySymbol})`,
                         `صافي البند (${currencySymbol})`,
                     ],
                     rows: lineRows,
-                    totalsRow: ['الإجمالي', '', '', '', sumQty, '', sumDiscount, sumLineNet],
+                    totalsRow: ['الإجمالي', '', '', '', '', '', sumBaseQty, '', sumDiscount, sumLineNet],
                 },
             ],
         });
@@ -2196,7 +2211,7 @@ const Sales: React.FC<SalesProps> = ({
                                                 inv.paidAmount ?? (status === 'مدفوعة' ? inv.total : 0)
                                             );
                                             const remaining = round2(Math.max(0, inv.total - paid));
-                                            const totalQty = inv.items.reduce((s, l) => s + l.quantity, 0);
+                                            const totalQty = inv.items.reduce((s, l) => s + getLineBaseQuantity(l), 0);
                                             const linkedTxCount = transactions.filter(
                                                 t => t.reference === inv.id
                                             ).length;
