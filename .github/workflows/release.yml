@@ -55,9 +55,9 @@ jobs:
       - name: التحقق من إعداد التحديث المجاني الآمن
         shell: pwsh
         run: |
-          $feed = Get-Content app-update.yml -Raw
-          if ($feed -notmatch '^provider:\s*github') {
-            throw 'app-update.yml يجب أن يستخدم GitHub Releases عبر HTTPS.'
+          $providerLine = (Get-Content app-update.yml -Encoding UTF8 | Where-Object { $_ -match '^provider:\s*github\s*$' } | Select-Object -First 1)
+          if (-not $providerLine) {
+            throw 'app-update.yml يجب أن يحتوي provider: github ولا يستخدم HTTP.'
           }
 
       - name: تثبيت الاعتماديات
