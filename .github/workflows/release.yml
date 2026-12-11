@@ -52,6 +52,14 @@ jobs:
             throw 'المستودع خاص. تحديثات electron-updater تحتاج مستودعًا عامًا، أو استخدم feed عامًا منفصلًا.'
           }
 
+      - name: التحقق من إعداد التحديث المجاني الآمن
+        shell: pwsh
+        run: |
+          $feed = Get-Content app-update.yml -Raw
+          if ($feed -notmatch '^provider:\s*github') {
+            throw 'app-update.yml يجب أن يستخدم GitHub Releases عبر HTTPS.'
+          }
+
       - name: تثبيت الاعتماديات
         run: npm ci
 
@@ -93,6 +101,10 @@ jobs:
           $exe = Get-Item "release/ERP-Warehouse-Setup-$version.exe"
           $blockmap = Get-Item "release/ERP-Warehouse-Setup-$version.exe.blockmap"
           $latest = Get-Item 'release/latest.yml'
+          $latestText = Get-Content -LiteralPath $latest.FullName -Raw
+          if ($latestText -notmatch 'sha512:\s*[A-Za-z0-9+/=]+') {
+            throw 'latest.yml لا يحتوي sha512 صالحاً للأصل؛ لن يتم رفع التحديث.'
+          }
 
           $files = @($exe, $blockmap, $latest)
           $lines = foreach ($file in $files) {

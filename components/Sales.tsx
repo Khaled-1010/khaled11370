@@ -41,6 +41,12 @@ import {
 import { getAllowedWarehousesForUser } from '../utils/rbac.ts';
 import { collectPricingLevelNames } from '../utils/pricing.ts';
 import { getLineBaseQuantity } from '../utils/units.ts';
+import {
+    getCustomerDeleteBlockReason,
+    normalizeCustomerEmail,
+    validateCustomerFields,
+    validateSalesCollection,
+} from '../utils/sales.ts';
 import InvoiceBuilderModal, { type EditableInvoiceRecord } from './InvoiceBuilderModal.tsx';
 import InvoicePreviewModal, { type UnifiedInvoiceRecord } from './InvoicePreviewModal.tsx';
 import PrintPreviewModal from './ui/PrintPreviewModal.tsx';
@@ -730,16 +736,31 @@ const Sales: React.FC<SalesProps> = ({
             setCusFormError('يرجى إدخال اسم العميل.');
             return;
         }
-        const duplicate = customers.some(
-            c => c.id !== editingCustomer?.id && c.name.trim().toLowerCase() === trimmedName.toLowerCase()
-        );
-        if (duplicate) {
-            setCusFormError(`يوجد عميل آخر مسجل باسم "${trimmedName}".`);
-            return;
-        }
-
         const termsVal = Math.max(0, Math.floor(Number(cusPaymentTermsDays) || 0));
         const creditVal = round2(Math.max(0, Number(cusCreditLimit) || 0));
+        const customerFieldError = validateCustomerFields(
+            customers,
+            {
+                id: editingCustomer?.id || 'new_customer',
+                name: trimmedName,
+                contact: cusContact.trim() || [cusPhone.trim(), cusEmail.trim()].filter(Boolean).join(' / '),
+                phone: cusPhone.trim() || undefined,
+                email: normalizeCustomerEmail(cusEmail) || undefined,
+                address: cusAddress.trim() || undefined,
+                taxNumber: cusTaxNumber.trim() || undefined,
+                category: cusCategory.trim() || undefined,
+                paymentTermsDays: termsVal,
+                creditLimit: creditVal,
+                pricingLevelName: cusPricingLevelName.trim() || undefined,
+                isActive: cusIsActive,
+                notes: cusNotes.trim() || undefined,
+            },
+            editingCustomer?.id,
+        );
+        if (customerFieldError) {
+            setCusFormError(customerFieldError);
+            return;
+        }
         const composedContact =
             cusContact.trim() || [cusPhone.trim(), cusEmail.trim()].filter(Boolean).join(' / ');
 
@@ -778,12 +799,14 @@ const Sales: React.FC<SalesProps> = ({
     };
 
     const handleRequestDeleteCustomer = (cus: Customer) => {
-        const summary = customerBalances.get(cus.id);
-        if (summary && (summary.invoiceCount > 0 || summary.totalVouchersCount > 0)) {
-            showStatus(
-                'error',
-                `لا يمكن حذف العميل "${cus.name}" لوجود ${formatArabicNumber(summary.invoiceCount)} فاتورة و ${formatArabicNumber(summary.totalVouchersCount)} سند مرتبط به.`
-            );
+        const reason = getCustomerDeleteBlockReason({
+            customer: cus,
+            customers,
+            salesInvoices,
+            vouchers,
+        });
+        if (reason) {
+            showStatus('error', reason);
             return;
         }
         setDeletingCustomer(cus);
@@ -901,26 +924,29 @@ const Sales: React.FC<SalesProps> = ({
         e.preventDefault();
         setColError('');
         const numericAmount = round2(Number(colAmount));
-        if (!numericAmount || numericAmount <= 0) {
-            setColError('يرجى إدخال مبلغ تحصيل صحيح أكبر من الصفر.');
-            return;
-        }
         if (!collectionModalState.customerId) {
             setColError('يرجى تحديد العميل.');
             return;
         }
 
+        const collectionCustomer = customerMap.get(collectionModalState.customerId);
+        const collectionValidation = validateSalesCollection({
+            invoice: collectionModalState.invoice || undefined,
+            customer: collectionModalState.invoice ? undefined : collectionCustomer,
+            amount: numericAmount,
+            currentCustomerBalance: collectionModalState.invoice
+                ? undefined
+                : customerBalances.get(collectionModalState.customerId)?.netBalance,
+            collectionDate: colDate,
+            treasuryAccountId: colAccountId || (colMethod === 'تحويل بنكي' ? coreAccounts.bankId : coreAccounts.cashId),
+        });
+        if (collectionValidation.ok === false) {
+            setColError(collectionValidation.error);
+            return;
+        }
+
         if (collectionModalState.invoice) {
             const inv = collectionModalState.invoice;
-            const currentPaid = round2(inv.paidAmount ?? (inv.status === 'مدفوعة' ? inv.total : 0));
-            const remaining = round2(Math.max(0, inv.total - currentPaid));
-            if (numericAmount > remaining + 0.01) {
-                setColError(
-                    `المبلغ المدخل (${formatAmount(numericAmount)}) يتجاوز المتبقي على الفاتورة (${formatAmount(remaining)} ${currencySymbol}).`
-                );
-                return;
-            }
-
             const res = buildInvoiceSettlementRecords({
                 kind: 'sales',
                 invoice: inv,

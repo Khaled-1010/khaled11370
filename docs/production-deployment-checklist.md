@@ -8,9 +8,9 @@
 
 ### 1. شهادة توقيع الكود (Authenticode) - إلزامي للتوزيع العام
 - [ ] شراء شهادة توقيع كود من جهة معتمدة (DigiCert, Sectigo, أو equivalente)
-- [ ] توقيع المثبّت NSIS باستخدام الشهادة أثناء عملية البناء (`CSC_LINK` و `CSC_KEY_PASSWORD`)
-- [ ] إضافة `publisherName` إلى `app-update.yml` مطابق لاسم الشهادة
-- [ ] تفعيل `win.verifyUpdateCodeSignature: true` في `package.json`
+- [ ] اختيار وضع التحديث: GitHub/HTTPS مجانياً عبر SHA-512؛ لا يلزم Authenticode لهذا الوضع.
+- [ ] التأكد أن `app-update.yml` يشير إلى المستودع العام الصحيح
+- [ ] إبقاء `win.verifyUpdateCodeSignature: false` لوضع التحديث المجاني عبر GitHub، مع تحقق `latest.yml` SHA-512
 - [ ] اختبار الترقية على نظام Windows نظيف مع بقاء بيانات المستخدم
 
 ### 2. تشفير الاتصال (HTTPS/TLS) - إلزامي

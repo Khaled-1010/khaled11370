@@ -98,16 +98,11 @@ docker compose exec app node scripts/docker-setup-admin.mjs
 
 نُشر `v1.0.16` بنجاح مع الأصول الأربعة، وتأكد تطابق `sha512` في `latest.yml` وتطابق بصمات SHA256 في `SHA256SUMS.txt` مع الملفات المنشورة. الإصدار `v1.0.15` يفتقد `.blockmap` لأنه نُشر قبل إصلاح مسار الرفع؛ لذلك يستخدم انتقاله إلى `v1.0.16` تنزيلًا كاملًا.
 
-### التوقيع والتحقق
+### التحديث المجاني الآمن
 
-المثبتات الحالية غير موقّعة. لذلك يضبط `package.json` الخيار `win.verifyUpdateCodeSignature: false`، ويسمح `electron/main.cjs` صراحةً بالتحديثات غير الموقّعة، ويعرض تحذيرًا في سجل التطبيق عند غياب `publisherName`. هذا يجعل التحديثات قابلة للعمل الآن، لكنه لا يتحقق من هوية الناشر، ولا يمنع تحذيرات SmartScreen عند التثبيت الأول. لا توزّع التطبيق للعامة بهذه الحالة.
+يعتمد النظام على GitHub Releases العامة عبر HTTPS. يتحقق electron-builder وelectron-updater من تجزئة SHA-512 للمثبت المُدرجة في `latest.yml`، ويرفع workflow قائمة `SHA256SUMS.txt` للتحقق الخارجي. لا توجد حاجة لشهادة Authenticode مدفوعة في وضع التحديث هذا.
 
-قبل النشر العام وفّر شهادة Authenticode موثوقة، ثم:
-
-- أضف `publisherName` المطابق لاسم الشهادة إلى `app-update.yml` وإعداد النشر.
-- أعد تفعيل التحقق بإزالة `win.verifyUpdateCodeSignature: false` أو ضبطه على `true`.
-- مرّر الشهادة إلى بيئة البناء عبر `CSC_LINK` و`CSC_KEY_PASSWORD` (أو خيارات التوقيع المناسبة)، واختبر ترقية موقّعة فوق نسخة سابقة.
-- راجع [قائمة تحقق إصدار Windows](docs/windows-release-checklist.md) قبل النشر.
+يحظر workflow إنشاء إصدار مع كود إصداري غير متطابق، ويطلب فقط مستودعاً عامًا والأصول الثلاثة اللازمة (`.exe`, `.blockmap`, `latest.yml`) وأرشيف SHA256.
 
 `app-update.yml` في جذر المشروع هو مرجع الـ feed؛ يكتب electron-builder نسخة مولّدة منه داخل `resources` أثناء البناء اعتمادًا على إعداد `build.publish`.
 

@@ -1,24 +1,24 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { lazy, Suspense, useState, useEffect, useRef } from 'react';
 import { buildReorderEmailPayloads, dispatchReorderEmail, isValidEmail } from './utils/reorderAlerts.ts';
 import { CheckCircleIcon, XMarkIcon } from './components/icons/Icons.tsx';
 
 import Sidebar from './components/Sidebar.tsx';
 import Header from './components/Header.tsx';
-import Dashboard from './components/Dashboard.tsx';
-import Items from './components/Items.tsx';
-import Warehouses from './components/Warehouses.tsx';
-import Transactions from './components/Transactions.tsx';
-import Stocktaking from './components/Stocktaking.tsx';
-import Purchases from './components/Purchases.tsx';
-import Sales from './components/Sales.tsx';
-import Invoices from './components/Invoices.tsx';
-import Vouchers from './components/Vouchers.tsx';
-import Accounts from './components/Accounts.tsx';
-import Reports from './components/Reports.tsx';
-import Users from './components/Users.tsx';
-import Barcode from './components/Barcode.tsx';
-import Backup from './components/Backup.tsx';
-import Settings from './components/Settings.tsx';
+const Dashboard = lazy(() => import('./components/Dashboard.tsx'));
+const Items = lazy(() => import('./components/Items.tsx'));
+const Warehouses = lazy(() => import('./components/Warehouses.tsx'));
+const Transactions = lazy(() => import('./components/Transactions.tsx'));
+const Stocktaking = lazy(() => import('./components/Stocktaking.tsx'));
+const Purchases = lazy(() => import('./components/Purchases.tsx'));
+const Sales = lazy(() => import('./components/Sales.tsx'));
+const Invoices = lazy(() => import('./components/Invoices.tsx'));
+const Vouchers = lazy(() => import('./components/Vouchers.tsx'));
+const Accounts = lazy(() => import('./components/Accounts.tsx'));
+const Reports = lazy(() => import('./components/Reports.tsx'));
+const Users = lazy(() => import('./components/Users.tsx'));
+const Barcode = lazy(() => import('./components/Barcode.tsx'));
+const Backup = lazy(() => import('./components/Backup.tsx'));
+const Settings = lazy(() => import('./components/Settings.tsx'));
 import Login from './components/Login.tsx';
 import type { ReportLaunchRequest } from './utils/reportsCatalog.ts';
 import { appendAuditLog } from './utils/reportsCatalog.ts';
@@ -969,7 +969,18 @@ const AppWorkspace: React.FC<{ bootstrapInfo: StorageBootstrapInfo }> = ({ boots
                             </div>
                         </div>
                     )}
-                    {renderPage()}
+                    <Suspense
+                        fallback={
+                            <div className="flex min-h-[280px] items-center justify-center rounded-xl border border-gray-800 bg-gray-900/40">
+                                <div className="flex items-center gap-3 text-sm text-gray-400">
+                                    <span className="w-6 h-6 rounded-full border-2 border-indigo-500 border-t-transparent animate-spin" />
+                                    جاري تحميل الشاشة...
+                                </div>
+                            </div>
+                        }
+                    >
+                        {renderPage()}
+                    </Suspense>
                 </main>
             </div>
         </div>

@@ -23,6 +23,13 @@ import {
 } from '../utils/erpIntegrity.ts';
 import { getAllowedWarehousesForUser } from '../utils/rbac.ts';
 import { getLineBaseQuantity } from '../utils/units.ts';
+import {
+    getInvoiceDeleteBlockReason,
+    getInvoicePaidAmount,
+    getInvoiceRemaining,
+    getInvoiceWarehouseId,
+    validateUnifiedInvoicePayment,
+} from '../utils/invoices.ts';
 import { exportWorkbookToXlsx, type ExcelCellInput } from '../utils/excelExport.ts';
 import InvoiceBuilderModal, { type EditableInvoiceRecord } from './InvoiceBuilderModal.tsx';
 import InvoicePreviewModal, { type UnifiedInvoiceRecord } from './InvoicePreviewModal.tsx';
@@ -303,8 +310,8 @@ const Invoices: React.FC<InvoicesProps> = ({
         const salesMapped = salesInvoices.map(inv => {
             const customer = customerMap.get(inv.customerId);
             const status: InvoiceStatus = inv.status ?? 'مدفوعة';
-            const paid = round2(inv.paidAmount ?? (status === 'مدفوعة' ? inv.total : 0));
-            const whId = inv.warehouseId || '';
+            const paid = round2(getInvoicePaidAmount(inv));
+            const whId = getInvoiceWarehouseId(inv, settings?.defaultWarehouseId, warehouses[0]?.id);
             return {
                 kind: 'sales' as const,
                 id: inv.id,
@@ -318,7 +325,7 @@ const Invoices: React.FC<InvoicesProps> = ({
                 expensesTotal: round2(inv.expensesTotal ?? 0),
                 total: round2(inv.total),
                 paid,
-                remaining: round2(Math.max(0, inv.total - paid)),
+                remaining: round2(getInvoiceRemaining(inv)),
                 status,
                 paymentMethod: inv.paymentMethod ?? 'نقدي',
                 warehouseId: whId,
@@ -341,8 +348,8 @@ const Invoices: React.FC<InvoicesProps> = ({
         const purchaseMapped = purchaseInvoices.map(inv => {
             const supplier = supplierMap.get(inv.supplierId);
             const status: InvoiceStatus = inv.status ?? 'مدفوعة';
-            const paid = round2(inv.paidAmount ?? (status === 'مدفوعة' ? inv.total : 0));
-            const whId = inv.warehouseId || '';
+            const paid = round2(getInvoicePaidAmount(inv));
+            const whId = getInvoiceWarehouseId(inv, settings?.defaultWarehouseId, warehouses[0]?.id);
             return {
                 kind: 'purchase' as const,
                 id: inv.id,
@@ -356,7 +363,7 @@ const Invoices: React.FC<InvoicesProps> = ({
                 expensesTotal: round2(inv.expensesTotal ?? 0),
                 total: round2(inv.total),
                 paid,
-                remaining: round2(Math.max(0, inv.total - paid)),
+                remaining: round2(getInvoiceRemaining(inv)),
                 status,
                 paymentMethod: inv.paymentMethod ?? 'نقدي',
                 warehouseId: whId,
@@ -515,21 +522,20 @@ const Invoices: React.FC<InvoicesProps> = ({
         if (!paymentTarget) return;
         setPayError('');
 
-        const amountNum = round2(Number(payAmount));
-        if (!amountNum || amountNum <= 0) {
-            setPayError('يرجى إدخال مبلغ صحيح أكبر من الصفر.');
-            return;
-        }
-
         const inv = paymentTarget.invoice;
-        const curPaid = round2(inv.paidAmount ?? (inv.status === 'مدفوعة' ? inv.total : 0));
-        const rem = round2(Math.max(0, inv.total - curPaid));
-        if (amountNum > rem + 0.01) {
-            setPayError(
-                `المبلغ المدخل (${formatMoney(amountNum)}) يتجاوز المتبقي على الفاتورة (${formatMoney(rem)} ${currencySymbol}).`
-            );
+        const treasuryAccountId = payAccountId || (payMethod === 'تحويل بنكي' ? coreAccounts.bankId : coreAccounts.cashId);
+        const paymentValidation = validateUnifiedInvoicePayment({
+            kind: paymentTarget.kind,
+            invoice: inv,
+            amount: payAmount,
+            paymentDate: payDate,
+            treasuryAccountId,
+        });
+        if (paymentValidation.ok === false) {
+            setPayError(paymentValidation.error);
             return;
         }
+        const amountNum = paymentValidation.amount;
 
         const result = buildInvoiceSettlementRecords({
             kind: paymentTarget.kind,
@@ -644,15 +650,16 @@ const Invoices: React.FC<InvoicesProps> = ({
     };
 
     const handleDeleteInvoice = (kind: 'sales' | 'purchase', id: string) => {
-        const linkedVouchers = vouchers.filter(v => v.linkedInvoiceId === id);
-        if (linkedVouchers.length > 0) {
+        const deleteReason = getInvoiceDeleteBlockReason({
+            kind,
+            invoiceId: id,
+            salesInvoices,
+            purchaseInvoices,
+            vouchers,
+        });
+        if (deleteReason) {
             setConfirmDeleteId(null);
-            showStatus(
-                'error',
-                `لا يمكن حذف الفاتورة ${toArabicDigits(id)} لوجود ${formatArabicNumber(linkedVouchers.length)} سند/شيك مرتبط بها (${linkedVouchers
-                    .map(v => toArabicDigits(v.voucherNumber))
-                    .join('، ')}). يرجى حذف السندات المرتبطة أولاً.`
-            );
+            showStatus('error', `${toArabicDigits(id)}: ${deleteReason}`);
             return;
         }
 

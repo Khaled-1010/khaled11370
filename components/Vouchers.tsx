@@ -18,6 +18,15 @@ import PrintPreviewModal from './ui/PrintPreviewModal.tsx';
 import type { VoucherPrintPayload } from './print/PrintableDocuments.tsx';
 import { resolvePrintSettings } from '../utils/printService.ts';
 import { computeAutoInvoiceJournalEntries } from '../utils/erpIntegrity.ts';
+import {
+    getCheckRemaining,
+    getCheckSettled,
+    getExpectedCheckStatus,
+    getNextVoucherNumber,
+    validateCheckInstallment,
+    validateCheckInstallmentDelete,
+    validateVoucherFields,
+} from '../utils/vouchers.ts';
 import { exportTableToXlsx } from '../utils/excelExport.ts';
 import {
     formatArabicAmount,
@@ -135,23 +144,6 @@ function diffDaysFromToday(targetIsoDate: string): number {
     return Math.round((target - todayStart) / (1000 * 60 * 60 * 24));
 }
 
-function getNextVoucherNumber(type: VoucherType, vouchers: Voucher[]): string {
-    const prefix = VOUCHER_PREFIX[type];
-    const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(`^${escaped}-(\\d+)$`);
-    let maxNum = 1000;
-    for (const v of vouchers) {
-        const match = v.voucherNumber.trim().match(regex);
-        if (match) {
-            const parsed = parseInt(match[1], 10);
-            if (!Number.isNaN(parsed) && parsed > maxNum) {
-                maxNum = parsed;
-            }
-        }
-    }
-    return `${prefix}-${maxNum + 1}`;
-}
-
 function getNextJournalId(entries: JournalEntry[]): string {
     let maxNum = 0;
     for (const entry of entries) {
@@ -178,11 +170,6 @@ function isTransferSide(type: VoucherType): boolean {
 
 function isCheckType(type: VoucherType): boolean {
     return type === 'قبض شيك' || type === 'صرف شيك';
-}
-
-function getCheckSettled(v: Voucher): number {
-    const installmentsSum = (v.checkInstallments ?? []).reduce((s, i) => s + (Number(i.amount) || 0), 0);
-    return round2(v.settledAmount ?? installmentsSum);
 }
 
 function typeToneClass(type: VoucherType): string {
@@ -1084,34 +1071,32 @@ const Vouchers: React.FC<VouchersProps> = ({
         e.preventDefault();
         setFormError('');
 
-        const amountVal = round2(Number(formAmount));
-        if (!amountVal || Number.isNaN(amountVal) || amountVal <= 0) {
-            setFormError('يرجى إدخال مبلغ صحيح أكبر من صفر.');
-            return;
-        }
-
         const numTrimmed = formNumber.trim() || getNextVoucherNumber(formType, vouchers);
-        if (
-            vouchers.some(
-                v =>
-                    v.id !== editingVoucher?.id &&
-                    v.voucherNumber.trim().toLowerCase() === numTrimmed.toLowerCase()
-            )
-        ) {
-            setFormError(`رقم السند "${numTrimmed}" مستخدم بالفعل.`);
+        const initialPaidChk = !editingVoucher && isCheckType(formType)
+            ? round2(Math.max(0, Number(formInitialPaidOnCheck) || 0))
+            : 0;
+        const voucherFieldValidation = validateVoucherFields({
+            vouchers,
+            editingVoucher,
+            voucherNumber: numTrimmed,
+            type: formType,
+            amount: formAmount,
+            date: formDate,
+            partyLinkedId: formCustomerId || formSupplierId || undefined,
+            linkedInvoiceId: formLinkedInvoiceId || undefined,
+            fromAccountId: formFromAccountId || undefined,
+            toAccountId: formToAccountId || undefined,
+            checkNumber: formCheckNumber,
+            checkImageUrl: formCheckImageUrl,
+            initialPaidAmount: initialPaidChk,
+        });
+        if (voucherFieldValidation.ok === false) {
+            setFormError(voucherFieldValidation.error);
             return;
         }
-
-        if (isTransferSide(formType) && formFromAccountId && formToAccountId && formFromAccountId === formToAccountId) {
-            setFormError('لا يمكن التحويل من نفس الحساب وإليه؛ يرجى اختيار حسابين مختلفين.');
-            return;
-        }
+        const amountVal = round2(Number(formAmount));
 
         const isChk = isCheckType(formType) || formMethod === 'شيك';
-        if (isChk && !formCheckNumber.trim()) {
-            setFormError('يرجى إدخال رقم الشيك.');
-            return;
-        }
 
         if (editingVoucher && isCheckType(editingVoucher.type)) {
             const existingSettled = getCheckSettled(editingVoucher);
@@ -1121,15 +1106,6 @@ const Vouchers: React.FC<VouchersProps> = ({
                 );
                 return;
             }
-        }
-
-        const initialPaidChk =
-            !editingVoucher && isCheckType(formType)
-                ? round2(Math.max(0, Number(formInitialPaidOnCheck) || 0))
-                : 0;
-        if (!editingVoucher && isCheckType(formType) && initialPaidChk > amountVal) {
-            setFormError('الدفعة الأولى للشيك لا يمكن أن تتجاوز إجمالي قيمة الشيك.');
-            return;
         }
 
         const trimmedCheckImg = formCheckImageUrl.trim();
@@ -1483,35 +1459,39 @@ const Vouchers: React.FC<VouchersProps> = ({
         if (!installmentTarget) return;
         setInstError('');
 
+        const treasuryAccId = instAccountId || (instMethod === 'نقدي' ? cashAccountId : bankAccountId);
+        const installmentValidation = validateCheckInstallment({
+            voucher: installmentTarget,
+            amount: instAmount,
+            date: instDate,
+            method: instMethod,
+            accountId: treasuryAccId,
+        });
+        if (installmentValidation.ok === false) {
+            setInstError(installmentValidation.error);
+            return;
+        }
+        const payVal = installmentValidation.amount;
         const settledBefore = getCheckSettled(installmentTarget);
-        const remaining = round2(Math.max(0, installmentTarget.amount - settledBefore));
-        const payVal = round2(Number(instAmount));
-
-        if (!payVal || Number.isNaN(payVal) || payVal <= 0) {
-            setInstError('يرجى إدخال مبلغ دفعة صحيح أكبر من صفر.');
-            return;
-        }
-        if (payVal > remaining + 0.01) {
-            setInstError(`مبلغ الدفعة يتجاوز المتبقي من الشيك (${formatAmount(remaining)} ${currencySymbol}).`);
-            return;
-        }
+        const remaining = getCheckRemaining(installmentTarget);
 
         const isIncoming = installmentTarget.type === 'قبض شيك';
         const nextSettled = round2(Math.min(installmentTarget.amount, settledBefore + payVal));
         const isFullySettled = nextSettled >= installmentTarget.amount - 0.01;
-        const nextStatus: CheckStatus = isIncoming
-            ? isFullySettled
-                ? 'محصّل بالكامل'
-                : 'محصّل جزئياً'
-            : isFullySettled
-            ? 'مسدد بالكامل'
-            : 'مسدد جزئياً';
+        const nextStatus: CheckStatus = getExpectedCheckStatus({
+            ...installmentTarget,
+            settledAmount: nextSettled,
+            checkInstallments: [...(installmentTarget.checkInstallments || []), {
+                id: 'pending_status_check',
+                date: instDate,
+                amount: payVal,
+                method: instMethod,
+            }],
+        });
 
         const counterAccId = isIncoming
             ? installmentTarget.fromAccountId || customersAccountId
             : installmentTarget.toAccountId || suppliersAccountId;
-        const treasuryAccId = instAccountId || (instMethod === 'نقدي' ? cashAccountId : bankAccountId);
-
         let jeId: string | undefined;
         if (treasuryAccId && counterAccId && treasuryAccId !== counterAccId) {
             jeId = getNextJournalId(journalEntries);
@@ -1585,22 +1565,19 @@ const Vouchers: React.FC<VouchersProps> = ({
             applyInvoiceDelta(isIncoming ? 'sales' : 'purchase', voucher.linkedInvoiceId, -inst.amount);
         }
 
+        const deleteValidation = validateCheckInstallmentDelete(voucher, inst);
+        if (deleteValidation) {
+            setDeletingInstallment(null);
+            showBanner('error', deleteValidation);
+            return;
+        }
         const nextInstallments = (voucher.checkInstallments || []).filter(i => i.id !== inst.id);
         const nextSettled = round2(Math.max(0, getCheckSettled(voucher) - inst.amount));
-        const nextStatus: CheckStatus =
-            voucher.checkStatus === 'مرتد'
-                ? 'مرتد'
-                : isIncoming
-                ? nextSettled >= voucher.amount - 0.01
-                    ? 'محصّل بالكامل'
-                    : nextSettled > 0.01
-                    ? 'محصّل جزئياً'
-                    : 'تحت التحصيل'
-                : nextSettled >= voucher.amount - 0.01
-                ? 'مسدد بالكامل'
-                : nextSettled > 0.01
-                ? 'مسدد جزئياً'
-                : 'قيد السداد';
+        const nextStatus: CheckStatus = getExpectedCheckStatus({
+            ...voucher,
+            settledAmount: nextSettled,
+            checkInstallments: nextInstallments,
+        });
 
         setVouchers(prev =>
             prev.map(v =>

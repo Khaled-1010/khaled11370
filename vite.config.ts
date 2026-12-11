@@ -27,6 +27,27 @@ export default defineConfig(() => {
         alias: {
           '@': path.resolve(__dirname, '.'),
         }
+      },
+      build: {
+        // Keep large vendor/reporting dependencies in cacheable chunks.
+        // This avoids shipping the entire application as one 1.8 MB entry bundle.
+        rollupOptions: {
+          output: {
+            manualChunks(id) {
+              if (id.includes('/node_modules/react/') || id.includes('/node_modules/react-dom/')) {
+                return 'react-vendor';
+              }
+              if (id.includes('/node_modules/xlsx/')) {
+                return 'xlsx-export';
+              }
+              if (id.includes('/node_modules/@google/genai/') || id.includes('/node_modules/nodemailer/')) {
+                return 'integrations';
+              }
+              // Let Rollup share remaining dependencies to avoid circular vendor chunks.
+              return undefined;
+            },
+          },
+        },
       }
     };
 });

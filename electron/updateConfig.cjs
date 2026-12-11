@@ -3,9 +3,8 @@
 function supportsAutomaticUpdates(configText, options = {}) {
     if (typeof configText !== 'string') return false;
 
-    const hasPublisherName = /^\s*publisherName:\s*["']?[^"'\s][^"']*["']?\s*$/m.test(configText);
-    const allowUnsignedUpdates = options != null && options.allowUnsignedUpdates === true;
-    if (!hasPublisherName && !allowUnsignedUpdates) return false;
+    // Free update mode: GitHub or HTTPS is authoritative, and electron-builder
+    // validates the downloaded artifact against latest.yml's SHA-512 checksum.
 
     const provider = /^\s*provider:\s*["']?(github|generic)["']?\s*$/m.exec(configText)?.[1];
     if (provider === 'github') {

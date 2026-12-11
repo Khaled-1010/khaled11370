@@ -25,6 +25,12 @@ import {
 } from '../utils/erpIntegrity.ts';
 import { getAllowedWarehousesForUser } from '../utils/rbac.ts';
 import { getLineBaseQuantity } from '../utils/units.ts';
+import {
+    getSupplierDeleteBlockReason,
+    normalizeEmail,
+    validatePurchasePayment,
+    validateSupplierFields,
+} from '../utils/purchases.ts';
 import Modal, { ConfirmModal } from './ui/Modal.tsx';
 import ArabicNumberInput from './ui/ArabicNumberInput.tsx';
 import { formatArabicAmount, formatArabicNumber, toArabicDigits } from '../utils/arabicNumbers.ts';
@@ -502,16 +508,30 @@ const Purchases: React.FC<PurchasesProps> = ({
             setSupFormError('يرجى إدخال اسم المورد.');
             return;
         }
-        const duplicate = suppliers.some(
-            s => s.id !== editingSupplier?.id && s.name.trim().toLowerCase() === trimmedName.toLowerCase()
-        );
-        if (duplicate) {
-            setSupFormError(`يوجد مورد آخر مسجل باسم "${trimmedName}".`);
-            return;
-        }
-
         const termsVal = Math.max(0, Math.floor(Number(supPaymentTermsDays) || 0));
         const creditVal = round2(Math.max(0, Number(supCreditLimit) || 0));
+        const supplierFieldError = validateSupplierFields(
+            suppliers,
+            {
+                id: editingSupplier?.id || 'new_supplier',
+                name: trimmedName,
+                contact: supContact.trim() || [supPhone.trim(), supEmail.trim()].filter(Boolean).join(' / '),
+                phone: supPhone.trim() || undefined,
+                email: normalizeEmail(supEmail) || undefined,
+                address: supAddress.trim() || undefined,
+                taxNumber: supTaxNumber.trim() || undefined,
+                category: supCategory.trim() || undefined,
+                paymentTermsDays: termsVal,
+                creditLimit: creditVal,
+                isActive: supIsActive,
+                notes: supNotes.trim() || undefined,
+            },
+            editingSupplier?.id,
+        );
+        if (supplierFieldError) {
+            setSupFormError(supplierFieldError);
+            return;
+        }
         const composedContact =
             supContact.trim() || [supPhone.trim(), supEmail.trim()].filter(Boolean).join(' / ');
 
@@ -549,12 +569,14 @@ const Purchases: React.FC<PurchasesProps> = ({
     };
 
     const handleRequestDeleteSupplier = (sup: Supplier) => {
-        const summary = supplierBalances.get(sup.id);
-        if (summary && (summary.invoiceCount > 0 || summary.totalVouchersCount > 0)) {
-            showStatus(
-                'error',
-                `لا يمكن حذف المورد "${sup.name}" لوجود ${formatArabicNumber(summary.invoiceCount)} فاتورة و ${formatArabicNumber(summary.totalVouchersCount)} سند مرتبط به.`
-            );
+        const reason = getSupplierDeleteBlockReason({
+            supplier: sup,
+            suppliers,
+            purchaseInvoices,
+            vouchers,
+        });
+        if (reason) {
+            showStatus('error', reason);
             return;
         }
         setDeletingSupplier(sup);
@@ -665,26 +687,29 @@ const Purchases: React.FC<PurchasesProps> = ({
         e.preventDefault();
         setPayError('');
         const numericAmount = round2(Number(payAmount));
-        if (!numericAmount || numericAmount <= 0) {
-            setPayError('يرجى إدخال مبلغ دفع صحيح أكبر من الصفر.');
-            return;
-        }
         if (!paymentModalState.supplierId) {
             setPayError('يرجى تحديد المورد.');
             return;
         }
 
+        const paymentSupplier = supplierMap.get(paymentModalState.supplierId);
+        const paymentValidation = validatePurchasePayment({
+            invoice: paymentModalState.invoice || undefined,
+            supplier: paymentModalState.invoice ? undefined : paymentSupplier,
+            amount: numericAmount,
+            currentSupplierBalance: paymentModalState.invoice
+                ? undefined
+                : supplierBalances.get(paymentModalState.supplierId)?.netBalance,
+            payDate,
+            treasuryAccountId: payAccountId || (payMethod === 'تحويل بنكي' ? coreAccounts.bankId : coreAccounts.cashId),
+        });
+        if (paymentValidation.ok === false) {
+            setPayError(paymentValidation.error);
+            return;
+        }
+
         if (paymentModalState.invoice) {
             const inv = paymentModalState.invoice;
-            const currentPaid = round2(inv.paidAmount ?? (inv.status === 'مدفوعة' ? inv.total : 0));
-            const remaining = round2(Math.max(0, inv.total - currentPaid));
-            if (numericAmount > remaining + 0.01) {
-                setPayError(
-                    `المبلغ المدخل (${formatAmount(numericAmount)}) يتجاوز المتبقي على الفاتورة (${formatAmount(remaining)} ${currencySymbol}).`
-                );
-                return;
-            }
-
             const res = buildInvoiceSettlementRecords({
                 kind: 'purchase',
                 invoice: inv,

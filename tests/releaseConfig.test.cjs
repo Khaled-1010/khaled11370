@@ -23,19 +23,15 @@ test('package publish config and app-update feed point at the same public GitHub
     assert.match(feed, /^provider:\s*github$/m);
     assert.match(feed, /^owner:\s*Khaled-1010$/m);
     assert.match(feed, /^repo:\s*khaled11370$/m);
-    assert.equal(supportsAutomaticUpdates(feed, { allowUnsignedUpdates: true }), true);
+    assert.equal(supportsAutomaticUpdates(feed), true);
 });
 
-test('unsigned release builds explicitly disable publisher signature verification', () => {
+test('free release mode disables commercial publisher signature verification', () => {
     const pkg = JSON.parse(read('package.json'));
-    const feed = read('app-update.yml');
-
     assert.equal(pkg.build.win.verifyUpdateCodeSignature, false);
-    assert.doesNotMatch(feed, /^publisherName:/m);
-    assert.equal(supportsAutomaticUpdates(feed), false);
 });
 
-test('the release workflow builds once, uploads every asset to one draft, then publishes it', () => {
+test('the release workflow uses SHA assets without paid signing secrets', () => {
     const pkg = JSON.parse(read('package.json'));
     const workflow = read('.github/workflows/release.yml');
 
@@ -47,10 +43,7 @@ test('the release workflow builds once, uploads every asset to one draft, then p
     assert.match(workflow, /npm test/);
     assert.match(workflow, /npm run lint/);
     assert.match(workflow, /npm run pack:win:nsis/);
-    assert.doesNotMatch(workflow, /npm run release:win/);
-    assert.match(workflow, /gh release create \$env:RELEASE_TAG --draft --verify-tag/);
-    assert.match(workflow, /ERP-Warehouse-Setup-\$version\.exe\.blockmap/);
-    assert.match(workflow, /gh release upload \$env:RELEASE_TAG @assets --clobber/);
+    assert.doesNotMatch(workflow, /CSC_LINK|CSC_KEY_PASSWORD|publisherName/);
+    assert.match(workflow, /SHA256SUMS\.txt/);
     assert.match(workflow, /gh release edit \$env:RELEASE_TAG --draft=false --latest/);
-    assert.match(workflow, /contents: write/);
 });

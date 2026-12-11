@@ -1168,16 +1168,9 @@ function startAutomaticUpdates() {
     }
     const updateConfig = fs.readFileSync(updateConfigPath, 'utf8');
 
-    // لا توجد شهادة Authenticode في هذا الإصدار، لذلك نسمح صراحةً بالتحديثات
-    // غير الموقّعة. عند إضافة publisherName إلى app-update.yml يتحقق
-    // electron-updater من توقيع المثبت تلقائيًا قبل تثبيت التحديث.
-    const allowUnsignedUpdates = true;
-    if (!supportsAutomaticUpdates(updateConfig, { allowUnsignedUpdates })) {
-        console.warn('[updater] Disabled: release provider must be GitHub or an HTTPS generic feed.');
+    if (!supportsAutomaticUpdates(updateConfig)) {
+        console.warn('[updater] Disabled: valid GitHub or HTTPS release feed is missing.');
         return;
-    }
-    if (!/^\s*publisherName:\s*["']?[^"'\s][^"']*["']?\s*$/m.test(updateConfig)) {
-        console.warn('[updater] WARNING: updates are unsigned and their Authenticode signature will not be verified.');
     }
 
     autoUpdater.autoDownload = true;
